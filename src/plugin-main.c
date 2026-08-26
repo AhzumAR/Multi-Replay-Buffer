@@ -23,6 +23,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <plugin-support.h>
 #include <util/bmem.h>
 #include <util/c99defs.h>
+#include <util/config-file.h>
 #include <util/darray.h>
 #include <util/dstr.h>
 #include <util/platform.h>
@@ -38,6 +39,7 @@ OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 #define TEST_OUTPUT_ID "multi_replay_buffer_test_output"
 #define PACKET_LOG_LIMIT 24
 #define USEC_PER_SEC 1000000LL
+#define MULTI_REPLAY_CONFIG_SECTION "MultiReplayBuffer"
 #ifdef _WIN32
 #define FFMPEG_MUX_EXE "obs-ffmpeg-mux.exe"
 #else
@@ -67,6 +69,7 @@ struct replay_packet_entry {
 
 struct replay_slot_config {
 	const char *name;
+	const char *config_key;
 	int seconds;
 };
 
@@ -99,9 +102,9 @@ struct multi_replay_output {
 };
 
 static const struct replay_slot_config replay_slots[] = {
-	{"30 seconds", 30},
-	{"60 seconds", 60},
-	{"120 seconds", 120},
+	{"30 seconds", "Slot30Enabled", 30},
+	{"60 seconds", "Slot60Enabled", 60},
+	{"120 seconds", "Slot120Enabled", 120},
 };
 
 static const size_t replay_slot_indices[] = {0, 1, 2};
@@ -117,6 +120,9 @@ static obs_hotkey_id save_slot_hotkeys[3] = {
 	OBS_INVALID_HOTKEY_ID,
 };
 static obs_hotkey_id save_all_hotkey = OBS_INVALID_HOTKEY_ID;
+static bool replay_slot_enabled[3] = {true, true, true};
+static bool replay_slot_settings_mutex_initialized;
+static pthread_mutex_t replay_slot_settings_mutex;
 static bool save_threads_mutex_initialized;
 static pthread_mutex_t save_threads_mutex;
 static DARRAY(pthread_t) save_threads;
@@ -154,16 +160,113 @@ static size_t replay_slot_count(void)
 	return sizeof(replay_slots) / sizeof(replay_slots[0]);
 }
 
+static bool replay_slot_is_enabled(size_t slot_index)
+{
+	bool enabled = false;
+
+	if (slot_index >= replay_slot_count())
+		return false;
+
+	if (!replay_slot_settings_mutex_initialized)
+		return replay_slot_enabled[slot_index];
+
+	pthread_mutex_lock(&replay_slot_settings_mutex);
+	enabled = replay_slot_enabled[slot_index];
+	pthread_mutex_unlock(&replay_slot_settings_mutex);
+
+	return enabled;
+}
+
 static int max_replay_slot_duration_sec(void)
 {
 	int max_seconds = 0;
 
+	if (replay_slot_settings_mutex_initialized)
+		pthread_mutex_lock(&replay_slot_settings_mutex);
+
 	for (size_t i = 0; i < replay_slot_count(); i++) {
+		if (!replay_slot_enabled[i])
+			continue;
+
 		if (replay_slots[i].seconds > max_seconds)
 			max_seconds = replay_slots[i].seconds;
 	}
 
+	if (replay_slot_settings_mutex_initialized)
+		pthread_mutex_unlock(&replay_slot_settings_mutex);
+
 	return max_seconds;
+}
+
+static void set_replay_slot_enabled(size_t slot_index, bool enabled)
+{
+	if (slot_index >= replay_slot_count())
+		return;
+
+	if (replay_slot_settings_mutex_initialized)
+		pthread_mutex_lock(&replay_slot_settings_mutex);
+
+	replay_slot_enabled[slot_index] = enabled;
+
+	if (replay_slot_settings_mutex_initialized)
+		pthread_mutex_unlock(&replay_slot_settings_mutex);
+}
+
+static void save_replay_slot_settings(void)
+{
+	config_t *config = obs_frontend_get_profile_config();
+
+	if (!config)
+		return;
+
+	for (size_t i = 0; i < replay_slot_count(); i++)
+		config_set_bool(config, MULTI_REPLAY_CONFIG_SECTION, replay_slots[i].config_key,
+				replay_slot_is_enabled(i));
+
+	config_save_safe(config, "tmp", NULL);
+}
+
+static void load_replay_slot_settings(void)
+{
+	config_t *config = obs_frontend_get_profile_config();
+
+	if (!config)
+		return;
+
+	for (size_t i = 0; i < replay_slot_count(); i++) {
+		config_set_default_bool(config, MULTI_REPLAY_CONFIG_SECTION, replay_slots[i].config_key, true);
+		set_replay_slot_enabled(i, config_get_bool(config, MULTI_REPLAY_CONFIG_SECTION,
+							   replay_slots[i].config_key));
+	}
+}
+
+static void update_replay_slot_enabled(size_t slot_index, bool enabled)
+{
+	if (slot_index >= replay_slot_count())
+		return;
+
+	set_replay_slot_enabled(slot_index, enabled);
+	save_replay_slot_settings();
+
+	obs_log(LOG_INFO, "replay slot '%s' %s", replay_slots[slot_index].name, enabled ? "enabled" : "disabled");
+}
+
+static void toggle_replay_slot_enabled(size_t slot_index)
+{
+	if (slot_index >= replay_slot_count())
+		return;
+
+	update_replay_slot_enabled(slot_index, !replay_slot_is_enabled(slot_index));
+}
+
+static void update_all_replay_slots_enabled(bool enabled)
+{
+	for (size_t i = 0; i < replay_slot_count(); i++)
+		set_replay_slot_enabled(i, enabled);
+
+	save_replay_slot_settings();
+
+	obs_log(LOG_INFO, "all replay slots %s", enabled ? "enabled" : "disabled");
 }
 
 static void copy_encoder_packet(struct encoder_packet *dst, const struct encoder_packet *src)
@@ -240,8 +343,18 @@ static void trim_old_packets_locked(struct multi_replay_output *context)
 	size_t keep_index = 0;
 	size_t keyframe_before_keep_after = DARRAY_INVALID;
 
-	if (!context->has_packets || max_seconds <= 0)
+	if (!context->has_packets)
 		return;
+
+	if (max_seconds <= 0) {
+		const size_t packet_count = context->packet_buffer.num;
+
+		release_packet_entries(context, 0, packet_count);
+		context->trimmed_packets += packet_count;
+		da_clear(context->packet_buffer);
+		update_packet_time_bounds_locked(context);
+		return;
+	}
 
 	for (size_t i = 0; i < context->packet_buffer.num; i++) {
 		struct replay_packet_entry *entry = &context->packet_buffer.array[i];
@@ -919,6 +1032,11 @@ static void queue_replay_slot_save(size_t slot_index)
 		return;
 	}
 
+	if (!replay_slot_is_enabled(slot_index)) {
+		obs_log(LOG_WARNING, "cannot save replay slot '%s' because it is disabled", replay_slots[slot_index].name);
+		return;
+	}
+
 	output = obs_output_get_ref(multi_replay_output);
 	if (!output)
 		return;
@@ -969,8 +1087,18 @@ cleanup:
 
 static void queue_all_replay_slot_saves(void)
 {
-	for (size_t i = 0; i < replay_slot_count(); i++)
+	size_t queued = 0;
+
+	for (size_t i = 0; i < replay_slot_count(); i++) {
+		if (!replay_slot_is_enabled(i))
+			continue;
+
 		queue_replay_slot_save(i);
+		queued++;
+	}
+
+	if (!queued)
+		obs_log(LOG_WARNING, "cannot save all replay slots because every slot is disabled");
 }
 
 static void log_master_buffer_summary(struct multi_replay_output *context, const char *label)
@@ -1402,6 +1530,41 @@ static void save_all_replays_menu_item_clicked(void *private_data)
 	queue_all_replay_slot_saves();
 }
 
+static void toggle_30_second_replay_slot_menu_item_clicked(void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+
+	toggle_replay_slot_enabled(0);
+}
+
+static void toggle_60_second_replay_slot_menu_item_clicked(void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+
+	toggle_replay_slot_enabled(1);
+}
+
+static void toggle_120_second_replay_slot_menu_item_clicked(void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+
+	toggle_replay_slot_enabled(2);
+}
+
+static void enable_all_replay_slots_menu_item_clicked(void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+
+	update_all_replay_slots_enabled(true);
+}
+
+static void disable_all_replay_slots_menu_item_clicked(void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+
+	update_all_replay_slots_enabled(false);
+}
+
 static void save_slot_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
 {
 	const size_t *slot_index = data;
@@ -1463,6 +1626,10 @@ static void frontend_event_callback(enum obs_frontend_event event, void *private
 		obs_log(LOG_INFO, "OBS replay buffer started; starting multi replay buffer skeleton");
 		start_multi_replay_output_from_replay_buffer();
 		break;
+	case OBS_FRONTEND_EVENT_PROFILE_CHANGED:
+		load_replay_slot_settings();
+		obs_log(LOG_INFO, "multi replay buffer slot settings reloaded for active profile");
+		break;
 	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPING:
 	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED:
 		if (multi_replay_output) {
@@ -1480,6 +1647,13 @@ bool obs_module_load(void)
 	obs_register_output(&multi_replay_output_info);
 	obs_register_output(&test_output_info);
 	da_init(save_threads);
+	if (pthread_mutex_init(&replay_slot_settings_mutex, NULL) == 0)
+		replay_slot_settings_mutex_initialized = true;
+	else
+		obs_log(LOG_WARNING, "failed to create replay slot settings mutex");
+
+	load_replay_slot_settings();
+
 	if (pthread_mutex_init(&save_threads_mutex, NULL) == 0)
 		save_threads_mutex_initialized = true;
 	else
@@ -1495,6 +1669,16 @@ bool obs_module_load(void)
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save 120s", save_120_second_replay_menu_item_clicked,
 					 NULL);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save All", save_all_replays_menu_item_clicked, NULL);
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Toggle 30s Slot",
+					 toggle_30_second_replay_slot_menu_item_clicked, NULL);
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Toggle 60s Slot",
+					 toggle_60_second_replay_slot_menu_item_clicked, NULL);
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Toggle 120s Slot",
+					 toggle_120_second_replay_slot_menu_item_clicked, NULL);
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Enable All Slots",
+					 enable_all_replay_slots_menu_item_clicked, NULL);
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Disable All Slots",
+					 disable_all_replay_slots_menu_item_clicked, NULL);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Test", test_menu_item_clicked, NULL);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Toggle Packet Logger", toggle_packet_logger_menu_item_clicked,
 					 NULL);
@@ -1506,6 +1690,10 @@ bool obs_module_load(void)
 	obs_log(LOG_INFO, "multi replay buffer tools menu item registered");
 	obs_log(LOG_INFO, "multi replay buffer save slot menu items registered");
 	obs_log(LOG_INFO, "multi replay buffer save hotkeys registered");
+	obs_log(LOG_INFO, "multi replay buffer slot states: 30s=%s 60s=%s 120s=%s",
+		replay_slot_is_enabled(0) ? "enabled" : "disabled",
+		replay_slot_is_enabled(1) ? "enabled" : "disabled",
+		replay_slot_is_enabled(2) ? "enabled" : "disabled");
 	obs_log(LOG_INFO, "test tools menu item registered");
 	obs_log(LOG_INFO, "packet logger tools menu item registered");
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
@@ -1522,6 +1710,10 @@ void obs_module_unload(void)
 	if (save_threads_mutex_initialized) {
 		pthread_mutex_destroy(&save_threads_mutex);
 		save_threads_mutex_initialized = false;
+	}
+	if (replay_slot_settings_mutex_initialized) {
+		pthread_mutex_destroy(&replay_slot_settings_mutex);
+		replay_slot_settings_mutex_initialized = false;
 	}
 	da_free(save_threads);
 	obs_log(LOG_INFO, "plugin unloaded");
