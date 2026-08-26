@@ -16,14 +16,26 @@ You should have received a copy of the GNU General Public License along
 with this program. If not, see <https://www.gnu.org/licenses/>
 */
 
+#include <obs-frontend-api.h>
 #include <obs-module.h>
 #include <plugin-support.h>
+#include <util/c99defs.h>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
+static void test_menu_item_clicked(void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+
+	obs_log(LOG_INFO, "test menu item clicked");
+}
+
 bool obs_module_load(void)
 {
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Test", test_menu_item_clicked, NULL);
+
+	obs_log(LOG_INFO, "test tools menu item registered");
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 	return true;
 }
