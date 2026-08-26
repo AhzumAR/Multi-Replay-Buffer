@@ -18,12 +18,17 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <obs-frontend-api.h>
 #include <obs-module.h>
+#include <media-io/audio-io.h>
+#include <media-io/video-io.h>
 #include <plugin-support.h>
 #include <util/bmem.h>
 #include <util/c99defs.h>
 #include <util/darray.h>
+#include <util/dstr.h>
 #include <util/platform.h>
+#include <util/pipe.h>
 #include <util/threading.h>
+#include <stdio.h>
 #include <string.h>
 
 OBS_DECLARE_MODULE()
@@ -33,6 +38,26 @@ OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 #define TEST_OUTPUT_ID "multi_replay_buffer_test_output"
 #define PACKET_LOG_LIMIT 24
 #define USEC_PER_SEC 1000000LL
+#ifdef _WIN32
+#define FFMPEG_MUX_EXE "obs-ffmpeg-mux.exe"
+#else
+#define FFMPEG_MUX_EXE "obs-ffmpeg-mux"
+#endif
+
+enum mux_packet_type {
+	MUX_PACKET_VIDEO,
+	MUX_PACKET_AUDIO,
+	MUX_PACKET_CHANGE_FILE,
+};
+
+struct mux_packet_info {
+	int64_t pts;
+	int64_t dts;
+	uint32_t size;
+	uint32_t index;
+	enum mux_packet_type type;
+	bool keyframe;
+};
 
 struct replay_packet_entry {
 	struct encoder_packet packet;
@@ -44,6 +69,8 @@ struct replay_slot_config {
 	const char *name;
 	int seconds;
 };
+
+typedef DARRAY(struct encoder_packet) mux_packet_array_t;
 
 struct test_output {
 	obs_output_t *output;
@@ -296,16 +323,515 @@ static size_t find_replay_slot_start_locked(struct multi_replay_output *context,
 	return DARRAY_INVALID;
 }
 
-static void log_replay_slot_summary(size_t slot_index)
+static void release_mux_packet_array(mux_packet_array_t *packets)
 {
+	for (size_t i = 0; i < packets->num; i++)
+		obs_encoder_packet_release(&packets->array[i]);
+
+	da_free(*packets);
+}
+
+static void find_best_filename(struct dstr *path, bool space)
+{
+	int num = 2;
+	const char *ext = strrchr(path->array, '.');
+
+	if (!os_file_exists(path->array) || !ext)
+		return;
+
+	const size_t extstart = ext - path->array;
+	struct dstr testpath;
+	dstr_init_copy_dstr(&testpath, path);
+
+	for (;;) {
+		dstr_resize(&testpath, extstart);
+		dstr_catf(&testpath, space ? " (%d)" : "_%d", num++);
+		dstr_cat(&testpath, ext);
+
+		if (!os_file_exists(testpath.array)) {
+			dstr_free(path);
+			dstr_init_move(path, &testpath);
+			break;
+		}
+	}
+}
+
+static bool generate_replay_slot_path(const struct replay_slot_config *slot, struct dstr *path)
+{
+	obs_output_t *replay_output = obs_frontend_get_replay_buffer_output();
+	if (!replay_output)
+		return false;
+
+	obs_data_t *settings = obs_output_get_settings(replay_output);
+	const char *directory = obs_data_get_string(settings, "directory");
+	const char *format = obs_data_get_string(settings, "format");
+	const char *extension = obs_data_get_string(settings, "extension");
+	const bool allow_spaces = obs_data_get_bool(settings, "allow_spaces");
+	char *filename = os_generate_formatted_filename(extension && *extension ? extension : "mp4", allow_spaces,
+							format && *format ? format : "%CCYY-%MM-%DD %hh-%mm-%ss");
+
+	dstr_copy(path, directory && *directory ? directory : ".");
+	dstr_replace(path, "\\", "/");
+	if (dstr_end(path) != '/')
+		dstr_cat_ch(path, '/');
+	dstr_cat(path, filename);
+
+	bfree(filename);
+	obs_data_release(settings);
+	obs_output_release(replay_output);
+
+	char *slash = strrchr(path->array, '/');
+	const char *dot = strrchr(path->array, '.');
+	if (!dot || (slash && dot < slash))
+		dot = path->array + path->len;
+
+	const size_t extstart = dot - path->array;
+	struct dstr ext;
+	dstr_init_copy(&ext, dot);
+	dstr_resize(path, extstart);
+	dstr_catf(path, allow_spaces ? " Multi Replay Buffer %ds" : "_Multi_Replay_Buffer_%ds", slot->seconds);
+	dstr_cat_dstr(path, &ext);
+	dstr_free(&ext);
+
+	slash = strrchr(path->array, '/');
+	if (slash) {
+		*slash = 0;
+		os_mkdirs(path->array);
+		*slash = '/';
+	}
+
+	find_best_filename(path, allow_spaces);
+	return true;
+}
+
+static bool snapshot_replay_slot_packets(struct multi_replay_output *context, const struct replay_slot_config *slot,
+					 mux_packet_array_t *packets, uint64_t *bytes, size_t *video_packets,
+					 size_t *audio_packets, double *span_sec)
+{
+	size_t start_index;
+	int64_t start_dts_usec = 0;
+	int64_t end_dts_usec = 0;
+
+	pthread_mutex_lock(&context->packet_mutex);
+
+	start_index = find_replay_slot_start_locked(context, slot->seconds);
+	if (start_index == DARRAY_INVALID) {
+		pthread_mutex_unlock(&context->packet_mutex);
+		obs_log(LOG_WARNING, "replay slot '%s' has no packets buffered yet", slot->name);
+		return false;
+	}
+
+	da_reserve(*packets, context->packet_buffer.num - start_index);
+
+	start_dts_usec = context->packet_buffer.array[start_index].dts_usec;
+	end_dts_usec = context->latest_dts_usec;
+
+	for (size_t i = start_index; i < context->packet_buffer.num; i++) {
+		struct replay_packet_entry *entry = &context->packet_buffer.array[i];
+		struct encoder_packet packet;
+
+		obs_encoder_packet_ref(&packet, &entry->packet);
+		da_push_back(*packets, &packet);
+
+		*bytes += entry->size;
+		if (entry->packet.type == OBS_ENCODER_VIDEO)
+			(*video_packets)++;
+		else
+			(*audio_packets)++;
+	}
+
+	pthread_mutex_unlock(&context->packet_mutex);
+
+	*span_sec = (double)(end_dts_usec - start_dts_usec) / (double)USEC_PER_SEC;
+	return true;
+}
+
+static int64_t packet_pts_usec(const struct encoder_packet *packet)
+{
+	return packet->timebase_den ? packet->pts * USEC_PER_SEC / packet->timebase_den : packet->dts_usec;
+}
+
+static void insert_adjusted_mux_packet(mux_packet_array_t *packets, struct encoder_packet *packet,
+				       int64_t video_dts_offset, int64_t *audio_dts_usec_offsets,
+				       int64_t video_pts_offset, int64_t *audio_dts_offsets)
+{
+	struct encoder_packet adjusted;
+	size_t idx;
+
+	obs_encoder_packet_ref(&adjusted, packet);
+
+	if (adjusted.type == OBS_ENCODER_VIDEO) {
+		adjusted.dts_usec -= video_dts_offset;
+		adjusted.dts -= video_pts_offset;
+		adjusted.pts -= video_pts_offset;
+	} else if (adjusted.track_idx < MAX_OUTPUT_AUDIO_ENCODERS) {
+		adjusted.dts_usec -= audio_dts_usec_offsets[adjusted.track_idx];
+		adjusted.dts -= audio_dts_offsets[adjusted.track_idx];
+		adjusted.pts -= audio_dts_offsets[adjusted.track_idx];
+	}
+
+	for (idx = packets->num; idx > 0; idx--) {
+		struct encoder_packet *existing = packets->array + (idx - 1);
+		if (existing->dts_usec < adjusted.dts_usec)
+			break;
+	}
+
+	da_insert(*packets, idx, &adjusted);
+}
+
+static void build_adjusted_mux_packets(mux_packet_array_t *dst, mux_packet_array_t *src)
+{
+	bool found_video = false;
+	bool found_audio[MAX_OUTPUT_AUDIO_ENCODERS] = {0};
+	int64_t video_dts_offset = 0;
+	int64_t video_pts_offset = 0;
+	int64_t audio_dts_usec_offsets[MAX_OUTPUT_AUDIO_ENCODERS] = {0};
+	int64_t audio_dts_offsets[MAX_OUTPUT_AUDIO_ENCODERS] = {0};
+
+	da_reserve(*dst, src->num);
+
+	for (size_t i = 0; i < src->num; i++) {
+		struct encoder_packet *packet = &src->array[i];
+
+		if (packet->type == OBS_ENCODER_VIDEO) {
+			if (!found_video) {
+				video_pts_offset = packet->pts;
+				video_dts_offset = packet_pts_usec(packet);
+				found_video = true;
+			}
+		} else if (packet->track_idx < MAX_OUTPUT_AUDIO_ENCODERS && !found_audio[packet->track_idx]) {
+			found_audio[packet->track_idx] = true;
+			audio_dts_usec_offsets[packet->track_idx] = packet->dts_usec;
+			audio_dts_offsets[packet->track_idx] = packet->dts;
+		}
+
+		insert_adjusted_mux_packet(dst, packet, video_dts_offset, audio_dts_usec_offsets, video_pts_offset,
+					   audio_dts_offsets);
+	}
+}
+
+static int video_color_primaries(const struct video_output_info *info)
+{
+	if (!info)
+		return 2;
+
+	switch (info->colorspace) {
+	case VIDEO_CS_601:
+		return 6;
+	case VIDEO_CS_DEFAULT:
+	case VIDEO_CS_709:
+	case VIDEO_CS_SRGB:
+		return 1;
+	case VIDEO_CS_2100_PQ:
+	case VIDEO_CS_2100_HLG:
+		return 9;
+	}
+
+	return 2;
+}
+
+static int video_color_transfer(const struct video_output_info *info)
+{
+	if (!info)
+		return 2;
+
+	switch (info->colorspace) {
+	case VIDEO_CS_601:
+		return 6;
+	case VIDEO_CS_DEFAULT:
+	case VIDEO_CS_709:
+		return 1;
+	case VIDEO_CS_SRGB:
+		return 13;
+	case VIDEO_CS_2100_PQ:
+		return 16;
+	case VIDEO_CS_2100_HLG:
+		return 18;
+	}
+
+	return 2;
+}
+
+static int video_color_space(const struct video_output_info *info)
+{
+	if (!info)
+		return 2;
+
+	switch (info->colorspace) {
+	case VIDEO_CS_601:
+		return 6;
+	case VIDEO_CS_DEFAULT:
+	case VIDEO_CS_709:
+	case VIDEO_CS_SRGB:
+		return 1;
+	case VIDEO_CS_2100_PQ:
+	case VIDEO_CS_2100_HLG:
+		return 9;
+	}
+
+	return 2;
+}
+
+static int video_color_range(const struct video_output_info *info)
+{
+	if (!info)
+		return 0;
+
+	return info->range == VIDEO_RANGE_FULL ? 2 : 1;
+}
+
+static int video_codec_tag(obs_encoder_t *video_encoder)
+{
+	obs_data_t *settings = obs_encoder_get_settings(video_encoder);
+	int codec_tag = (int)obs_data_get_int(settings, "codec_type");
+
+	obs_data_release(settings);
+
+#ifdef _WIN32
+	codec_tag = ((codec_tag >> 24) & 0x000000FF) | ((codec_tag << 8) & 0x00FF0000) |
+		    ((codec_tag >> 8) & 0x0000FF00) | ((codec_tag << 24) & 0xFF000000);
+#endif
+
+	return codec_tag;
+}
+
+static void add_video_encoder_params(os_process_args_t *args, obs_output_t *output, obs_encoder_t *video_encoder)
+{
+	obs_data_t *settings = obs_encoder_get_settings(video_encoder);
+	const int bitrate = (int)obs_data_get_int(settings, "bitrate");
+	video_t *video = obs_get_video();
+	const struct video_output_info *info = video_output_get_info(video);
+
+	obs_data_release(settings);
+
+	os_process_args_add_arg(args, obs_encoder_get_codec(video_encoder));
+	os_process_args_add_argf(args, "%d", bitrate);
+	os_process_args_add_argf(args, "%d", (int)obs_encoder_get_width(video_encoder));
+	os_process_args_add_argf(args, "%d", (int)obs_encoder_get_height(video_encoder));
+	os_process_args_add_argf(args, "%d", video_color_primaries(info));
+	os_process_args_add_argf(args, "%d", video_color_transfer(info));
+	os_process_args_add_argf(args, "%d", video_color_space(info));
+	os_process_args_add_argf(args, "%d", video_color_range(info));
+	os_process_args_add_arg(args, "0");
+	os_process_args_add_arg(args, "0");
+	os_process_args_add_argf(args, "%d", info ? (int)info->fps_num : 60);
+	os_process_args_add_argf(args, "%d", info ? (int)info->fps_den : 1);
+	os_process_args_add_argf(args, "%d", video_codec_tag(video_encoder));
+}
+
+static void add_audio_encoder_params(os_process_args_t *args, obs_encoder_t *audio_encoder)
+{
+	obs_data_t *settings = obs_encoder_get_settings(audio_encoder);
+	const int bitrate = (int)obs_data_get_int(settings, "bitrate");
+	audio_t *audio = obs_get_audio();
+
+	obs_data_release(settings);
+
+	os_process_args_add_arg(args, obs_encoder_get_name(audio_encoder));
+	os_process_args_add_argf(args, "%d", bitrate);
+	os_process_args_add_argf(args, "%d", (int)obs_encoder_get_sample_rate(audio_encoder));
+	os_process_args_add_argf(args, "%d", (int)obs_encoder_get_frame_size(audio_encoder));
+	os_process_args_add_arg(args, "0");
+	os_process_args_add_argf(args, "%d", (int)audio_output_get_channels(audio));
+}
+
+static os_process_pipe_t *start_mux_pipe(obs_output_t *output, const char *path, const char *muxer_settings)
+{
+	obs_encoder_t *video_encoder = obs_output_get_video_encoder(output);
+	obs_encoder_t *audio_encoders[MAX_OUTPUT_AUDIO_ENCODERS] = {0};
+	int audio_tracks = 0;
+	char *exe = os_get_executable_path_ptr(FFMPEG_MUX_EXE);
+	os_process_args_t *args = NULL;
+	os_process_pipe_t *pipe = NULL;
+
+	for (; audio_tracks < MAX_OUTPUT_AUDIO_ENCODERS; audio_tracks++) {
+		audio_encoders[audio_tracks] = obs_output_get_audio_encoder(output, audio_tracks);
+		if (!audio_encoders[audio_tracks])
+			break;
+	}
+
+	if (!exe) {
+		obs_log(LOG_ERROR, "failed to find %s", FFMPEG_MUX_EXE);
+		return NULL;
+	}
+
+	args = os_process_args_create(exe);
+	bfree(exe);
+
+	os_process_args_add_arg(args, path);
+	os_process_args_add_argf(args, "%d", video_encoder ? 1 : 0);
+	os_process_args_add_argf(args, "%d", audio_tracks);
+
+	if (video_encoder)
+		add_video_encoder_params(args, output, video_encoder);
+
+	if (audio_tracks) {
+		os_process_args_add_arg(args, obs_encoder_get_codec(audio_encoders[0]));
+		for (int i = 0; i < audio_tracks; i++)
+			add_audio_encoder_params(args, audio_encoders[i]);
+	}
+
+	os_process_args_add_arg(args, "");
+	os_process_args_add_arg(args, muxer_settings ? muxer_settings : "");
+
+	obs_log(LOG_INFO,
+		"starting muxer: path='%s' video=%s width=%u height=%u audio_tracks=%d audio_codec=%s muxer_settings='%s'",
+		path, video_encoder ? obs_encoder_get_codec(video_encoder) : "none",
+		video_encoder ? obs_encoder_get_width(video_encoder) : 0,
+		video_encoder ? obs_encoder_get_height(video_encoder) : 0, audio_tracks,
+		audio_tracks ? obs_encoder_get_codec(audio_encoders[0]) : "none",
+		muxer_settings ? muxer_settings : "");
+
+	pipe = os_process_pipe_create2(args, "w");
+	os_process_args_destroy(args);
+
+	return pipe;
+}
+
+static bool write_mux_packet(os_process_pipe_t *pipe, const struct encoder_packet *packet)
+{
+	const bool is_video = packet->type == OBS_ENCODER_VIDEO;
+	struct mux_packet_info info = {
+		.pts = packet->pts,
+		.dts = packet->dts,
+		.size = (uint32_t)packet->size,
+		.index = (uint32_t)packet->track_idx,
+		.type = is_video ? MUX_PACKET_VIDEO : MUX_PACKET_AUDIO,
+		.keyframe = packet->keyframe,
+	};
+
+	if (packet->size > UINT32_MAX) {
+		obs_log(LOG_WARNING, "mux packet too large to write: size=%zu", packet->size);
+		return false;
+	}
+
+	if (os_process_pipe_write(pipe, (const uint8_t *)&info, sizeof(info)) != sizeof(info))
+		return false;
+
+	if (packet->size && os_process_pipe_write(pipe, packet->data, packet->size) != packet->size)
+		return false;
+
+	return true;
+}
+
+static bool write_mux_headers(os_process_pipe_t *pipe, obs_output_t *output)
+{
+	struct encoder_packet header = {0};
+	obs_encoder_t *video_encoder = obs_output_get_video_encoder(output);
+
+	if (video_encoder) {
+		header.type = OBS_ENCODER_VIDEO;
+		header.timebase_den = 1;
+
+		if (!obs_encoder_get_extra_data(video_encoder, &header.data, &header.size) ||
+		    !write_mux_packet(pipe, &header))
+			return false;
+	}
+
+	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++) {
+		obs_encoder_t *audio_encoder = obs_output_get_audio_encoder(output, i);
+		if (!audio_encoder)
+			break;
+
+		memset(&header, 0, sizeof(header));
+		header.type = OBS_ENCODER_AUDIO;
+		header.timebase_den = 1;
+		header.track_idx = i;
+
+		if (!obs_encoder_get_extra_data(audio_encoder, &header.data, &header.size) ||
+		    !write_mux_packet(pipe, &header))
+			return false;
+	}
+
+	return true;
+}
+
+static bool get_replay_muxer_settings(struct dstr *muxer_settings)
+{
+	obs_output_t *replay_output = obs_frontend_get_replay_buffer_output();
+	if (!replay_output)
+		return false;
+
+	obs_data_t *settings = obs_output_get_settings(replay_output);
+	dstr_copy(muxer_settings, obs_data_get_string(settings, "muxer_settings"));
+	obs_data_release(settings);
+	obs_output_release(replay_output);
+	return true;
+}
+
+static void log_muxer_stderr(os_process_pipe_t *pipe, const char *slot_name)
+{
+	char error[2048];
+	size_t len = os_process_pipe_read_err(pipe, (uint8_t *)error, sizeof(error) - 1);
+
+	if (!len)
+		return;
+
+	error[len] = 0;
+	obs_log(LOG_WARNING, "muxer stderr for replay slot '%s': %s", slot_name, error);
+}
+
+static bool write_replay_slot_file(obs_output_t *output, const struct replay_slot_config *slot,
+				   mux_packet_array_t *source_packets, const char *path)
+{
+	mux_packet_array_t mux_packets;
+	struct dstr muxer_settings = {0};
+	os_process_pipe_t *pipe = NULL;
+	bool success = false;
+
+	da_init(mux_packets);
+	build_adjusted_mux_packets(&mux_packets, source_packets);
+
+	if (!get_replay_muxer_settings(&muxer_settings))
+		dstr_copy(&muxer_settings, "");
+
+	pipe = start_mux_pipe(output, path, muxer_settings.array);
+	if (!pipe) {
+		obs_log(LOG_WARNING, "failed to start muxer for replay slot '%s'", slot->name);
+		goto cleanup;
+	}
+
+	if (!write_mux_headers(pipe, output)) {
+		obs_log(LOG_WARNING, "failed to write mux headers for replay slot '%s'", slot->name);
+		log_muxer_stderr(pipe, slot->name);
+		goto cleanup;
+	}
+
+	for (size_t i = 0; i < mux_packets.num; i++) {
+		if (!write_mux_packet(pipe, &mux_packets.array[i])) {
+			obs_log(LOG_WARNING, "failed to write mux packet for replay slot '%s'", slot->name);
+			log_muxer_stderr(pipe, slot->name);
+			goto cleanup;
+		}
+	}
+
+	success = true;
+
+cleanup:
+	if (pipe) {
+		const int code = os_process_pipe_destroy(pipe);
+		if (success && code != 0) {
+			obs_log(LOG_WARNING, "muxer exited with code %d for replay slot '%s'", code, slot->name);
+			success = false;
+		}
+	}
+
+	release_mux_packet_array(&mux_packets);
+	dstr_free(&muxer_settings);
+	return success;
+}
+
+static void save_replay_slot(size_t slot_index)
+{
+	obs_output_t *output = NULL;
 	struct multi_replay_output *context = NULL;
 	const struct replay_slot_config *slot = NULL;
-	size_t start_index;
+	mux_packet_array_t source_packets;
+	struct dstr path = {0};
 	uint64_t bytes = 0;
 	size_t video_packets = 0;
 	size_t audio_packets = 0;
-	int64_t start_dts_usec = 0;
-	int64_t end_dts_usec = 0;
+	double span_sec = 0.0;
 
 	if (slot_index >= replay_slot_count())
 		return;
@@ -315,40 +841,40 @@ static void log_replay_slot_summary(size_t slot_index)
 		return;
 	}
 
-	context = obs_obj_get_data(multi_replay_output);
-	if (!context)
+	output = obs_output_get_ref(multi_replay_output);
+	if (!output)
 		return;
+
+	context = obs_obj_get_data(output);
+	if (!context)
+		goto cleanup;
 
 	slot = &replay_slots[slot_index];
+	da_init(source_packets);
 
-	pthread_mutex_lock(&context->packet_mutex);
+	if (!snapshot_replay_slot_packets(context, slot, &source_packets, &bytes, &video_packets, &audio_packets,
+					  &span_sec))
+		goto cleanup_packets;
 
-	start_index = find_replay_slot_start_locked(context, slot->seconds);
-	if (start_index == DARRAY_INVALID) {
-		pthread_mutex_unlock(&context->packet_mutex);
-		obs_log(LOG_WARNING, "replay slot '%s' has no packets buffered yet", slot->name);
-		return;
+	obs_log(LOG_INFO, "saving replay slot '%s': packets=%zu video=%zu audio=%zu bytes=%llu span=%.2f sec",
+		slot->name, source_packets.num, video_packets, audio_packets, (unsigned long long)bytes, span_sec);
+
+	if (!generate_replay_slot_path(slot, &path)) {
+		obs_log(LOG_WARNING, "failed to generate output path for replay slot '%s'", slot->name);
+		goto cleanup_packets;
 	}
 
-	start_dts_usec = context->packet_buffer.array[start_index].dts_usec;
-	end_dts_usec = context->latest_dts_usec;
+	if (write_replay_slot_file(output, slot, &source_packets, path.array))
+		obs_log(LOG_INFO, "saved replay slot '%s' to '%s'", slot->name, path.array);
+	else
+		obs_log(LOG_WARNING, "failed to save replay slot '%s' to '%s'", slot->name, path.array);
 
-	for (size_t i = start_index; i < context->packet_buffer.num; i++) {
-		struct replay_packet_entry *entry = &context->packet_buffer.array[i];
+	dstr_free(&path);
 
-		bytes += entry->size;
-		if (entry->packet.type == OBS_ENCODER_VIDEO)
-			video_packets++;
-		else
-			audio_packets++;
-	}
-
-	pthread_mutex_unlock(&context->packet_mutex);
-
-	obs_log(LOG_INFO,
-		"replay slot '%s' ready: packets=%zu video=%zu audio=%zu bytes=%llu span=%.2f sec (writer not implemented yet)",
-		slot->name, video_packets + audio_packets, video_packets, audio_packets, (unsigned long long)bytes,
-		(double)(end_dts_usec - start_dts_usec) / (double)USEC_PER_SEC);
+cleanup_packets:
+	release_mux_packet_array(&source_packets);
+cleanup:
+	obs_output_release(output);
 }
 
 static void log_master_buffer_summary(struct multi_replay_output *context, const char *label)
@@ -756,21 +1282,21 @@ static void save_30_second_replay_menu_item_clicked(void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
 
-	log_replay_slot_summary(0);
+	save_replay_slot(0);
 }
 
 static void save_60_second_replay_menu_item_clicked(void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
 
-	log_replay_slot_summary(1);
+	save_replay_slot(1);
 }
 
 static void save_120_second_replay_menu_item_clicked(void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
 
-	log_replay_slot_summary(2);
+	save_replay_slot(2);
 }
 
 static void frontend_event_callback(enum obs_frontend_event event, void *private_data)
