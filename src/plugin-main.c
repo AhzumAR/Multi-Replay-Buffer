@@ -21,7 +21,10 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <plugin-support.h>
 #include <util/bmem.h>
 #include <util/c99defs.h>
+#include <util/darray.h>
 #include <util/platform.h>
+#include <util/threading.h>
+#include <string.h>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
@@ -29,7 +32,18 @@ OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 #define MULTI_REPLAY_OUTPUT_ID "multi_replay_buffer"
 #define TEST_OUTPUT_ID "multi_replay_buffer_test_output"
 #define PACKET_LOG_LIMIT 24
-#define MULTI_REPLAY_PACKET_LOG_LIMIT 24
+#define USEC_PER_SEC 1000000LL
+
+struct replay_packet_entry {
+	struct encoder_packet packet;
+	int64_t dts_usec;
+	size_t size;
+};
+
+struct replay_slot_config {
+	const char *name;
+	int seconds;
+};
 
 struct test_output {
 	obs_output_t *output;
@@ -38,9 +52,22 @@ struct test_output {
 struct multi_replay_output {
 	obs_output_t *output;
 	bool active;
-	size_t packets_logged;
 	uint64_t video_packets;
 	uint64_t audio_packets[MAX_OUTPUT_AUDIO_ENCODERS];
+	uint64_t trimmed_packets;
+	uint64_t buffered_bytes;
+	bool packet_mutex_initialized;
+	bool has_packets;
+	int64_t oldest_dts_usec;
+	int64_t latest_dts_usec;
+	pthread_mutex_t packet_mutex;
+	DARRAY(struct replay_packet_entry) packet_buffer;
+};
+
+static const struct replay_slot_config replay_slots[] = {
+	{"30 seconds", 30},
+	{"60 seconds", 60},
+	{"120 seconds", 120},
 };
 
 static obs_output_t *multi_replay_output;
@@ -51,6 +78,7 @@ static uint64_t packet_logger_audio_packets[MAX_OUTPUT_AUDIO_ENCODERS];
 
 static void copy_replay_buffer_encoders(obs_output_t *target_output, obs_output_t *source_output);
 static void release_multi_replay_output(void);
+static bool start_multi_replay_output_from_replay_buffer(void);
 
 static const char *packet_type_name(const struct encoder_packet *pkt)
 {
@@ -74,6 +102,276 @@ static void log_audio_counts(const char *label, const uint64_t *audio_packets)
 		(unsigned long long)audio_packets[5]);
 }
 
+static size_t replay_slot_count(void)
+{
+	return sizeof(replay_slots) / sizeof(replay_slots[0]);
+}
+
+static int max_replay_slot_duration_sec(void)
+{
+	int max_seconds = 0;
+
+	for (size_t i = 0; i < replay_slot_count(); i++) {
+		if (replay_slots[i].seconds > max_seconds)
+			max_seconds = replay_slots[i].seconds;
+	}
+
+	return max_seconds;
+}
+
+static void copy_encoder_packet(struct encoder_packet *dst, const struct encoder_packet *src)
+{
+	long *refs = NULL;
+
+	*dst = *src;
+
+	if (!src->data || !src->size) {
+		dst->data = NULL;
+		dst->size = 0;
+		return;
+	}
+
+	refs = bmalloc(src->size + sizeof(*refs));
+	*refs = 1;
+	dst->data = (uint8_t *)(refs + 1);
+	memcpy(dst->data, src->data, src->size);
+}
+
+static void reset_packet_buffer_tracking(struct multi_replay_output *context)
+{
+	context->trimmed_packets = 0;
+	context->buffered_bytes = 0;
+	context->has_packets = false;
+	context->oldest_dts_usec = 0;
+	context->latest_dts_usec = 0;
+}
+
+static void release_packet_entries(struct multi_replay_output *context, size_t start, size_t end)
+{
+	if (end <= start)
+		return;
+
+	for (size_t i = start; i < end; i++) {
+		struct replay_packet_entry *entry = &context->packet_buffer.array[i];
+
+		if (context->buffered_bytes >= entry->size)
+			context->buffered_bytes -= entry->size;
+		else
+			context->buffered_bytes = 0;
+
+		obs_encoder_packet_release(&entry->packet);
+	}
+}
+
+static void update_packet_time_bounds_locked(struct multi_replay_output *context)
+{
+	if (!context->packet_buffer.num) {
+		context->has_packets = false;
+		context->oldest_dts_usec = 0;
+		context->latest_dts_usec = 0;
+		return;
+	}
+
+	context->has_packets = true;
+	context->oldest_dts_usec = context->packet_buffer.array[0].dts_usec;
+	context->latest_dts_usec = context->packet_buffer.array[0].dts_usec;
+
+	for (size_t i = 1; i < context->packet_buffer.num; i++) {
+		const int64_t dts_usec = context->packet_buffer.array[i].dts_usec;
+
+		if (dts_usec < context->oldest_dts_usec)
+			context->oldest_dts_usec = dts_usec;
+		if (dts_usec > context->latest_dts_usec)
+			context->latest_dts_usec = dts_usec;
+	}
+}
+
+static void trim_old_packets_locked(struct multi_replay_output *context)
+{
+	const int max_seconds = max_replay_slot_duration_sec();
+	const int64_t keep_after = context->latest_dts_usec - (int64_t)max_seconds * USEC_PER_SEC;
+	size_t keep_index = 0;
+	size_t keyframe_before_keep_after = DARRAY_INVALID;
+
+	if (!context->has_packets || max_seconds <= 0)
+		return;
+
+	for (size_t i = 0; i < context->packet_buffer.num; i++) {
+		struct replay_packet_entry *entry = &context->packet_buffer.array[i];
+
+		if (entry->packet.type == OBS_ENCODER_VIDEO && entry->packet.keyframe &&
+		    entry->dts_usec <= keep_after) {
+			keyframe_before_keep_after = i;
+		}
+
+		if (entry->dts_usec >= keep_after) {
+			keep_index = keyframe_before_keep_after != DARRAY_INVALID ? keyframe_before_keep_after : i;
+			break;
+		}
+	}
+
+	if (keep_index == 0)
+		return;
+
+	release_packet_entries(context, 0, keep_index);
+	context->trimmed_packets += keep_index;
+	da_erase_range(context->packet_buffer, 0, keep_index);
+	update_packet_time_bounds_locked(context);
+}
+
+static void clear_packet_buffer(struct multi_replay_output *context)
+{
+	if (!context)
+		return;
+
+	if (context->packet_mutex_initialized)
+		pthread_mutex_lock(&context->packet_mutex);
+
+	release_packet_entries(context, 0, context->packet_buffer.num);
+	da_free(context->packet_buffer);
+	reset_packet_buffer_tracking(context);
+
+	if (context->packet_mutex_initialized)
+		pthread_mutex_unlock(&context->packet_mutex);
+}
+
+static void store_packet_in_buffer(struct multi_replay_output *context, const struct encoder_packet *packet)
+{
+	struct replay_packet_entry entry = {0};
+
+	copy_encoder_packet(&entry.packet, packet);
+	entry.dts_usec = packet->dts_usec;
+	entry.size = packet->size;
+
+	pthread_mutex_lock(&context->packet_mutex);
+
+	da_push_back(context->packet_buffer, &entry);
+	context->buffered_bytes += entry.size;
+
+	if (!context->has_packets) {
+		context->has_packets = true;
+		context->oldest_dts_usec = entry.dts_usec;
+		context->latest_dts_usec = entry.dts_usec;
+	} else {
+		if (entry.dts_usec < context->oldest_dts_usec)
+			context->oldest_dts_usec = entry.dts_usec;
+		if (entry.dts_usec > context->latest_dts_usec)
+			context->latest_dts_usec = entry.dts_usec;
+	}
+
+	trim_old_packets_locked(context);
+
+	pthread_mutex_unlock(&context->packet_mutex);
+}
+
+static size_t find_replay_slot_start_locked(struct multi_replay_output *context, int seconds)
+{
+	const int64_t keep_after = context->latest_dts_usec - (int64_t)seconds * USEC_PER_SEC;
+	size_t keyframe_before_keep_after = DARRAY_INVALID;
+	size_t first_keyframe_after_keep_after = DARRAY_INVALID;
+	size_t first_packet_after_keep_after = DARRAY_INVALID;
+
+	for (size_t i = 0; i < context->packet_buffer.num; i++) {
+		struct replay_packet_entry *entry = &context->packet_buffer.array[i];
+
+		if (entry->dts_usec >= keep_after && first_packet_after_keep_after == DARRAY_INVALID)
+			first_packet_after_keep_after = i;
+
+		if (entry->packet.type != OBS_ENCODER_VIDEO || !entry->packet.keyframe)
+			continue;
+
+		if (entry->dts_usec <= keep_after)
+			keyframe_before_keep_after = i;
+		else if (first_keyframe_after_keep_after == DARRAY_INVALID)
+			first_keyframe_after_keep_after = i;
+	}
+
+	if (keyframe_before_keep_after != DARRAY_INVALID)
+		return keyframe_before_keep_after;
+	if (first_keyframe_after_keep_after != DARRAY_INVALID)
+		return first_keyframe_after_keep_after;
+	if (first_packet_after_keep_after != DARRAY_INVALID)
+		return first_packet_after_keep_after;
+
+	return DARRAY_INVALID;
+}
+
+static void log_replay_slot_summary(size_t slot_index)
+{
+	struct multi_replay_output *context = NULL;
+	const struct replay_slot_config *slot = NULL;
+	size_t start_index;
+	uint64_t bytes = 0;
+	size_t video_packets = 0;
+	size_t audio_packets = 0;
+	int64_t start_dts_usec = 0;
+	int64_t end_dts_usec = 0;
+
+	if (slot_index >= replay_slot_count())
+		return;
+
+	if (!multi_replay_output || !obs_output_active(multi_replay_output)) {
+		obs_log(LOG_WARNING, "cannot save replay slot because Multi Replay Buffer is not active");
+		return;
+	}
+
+	context = obs_obj_get_data(multi_replay_output);
+	if (!context)
+		return;
+
+	slot = &replay_slots[slot_index];
+
+	pthread_mutex_lock(&context->packet_mutex);
+
+	start_index = find_replay_slot_start_locked(context, slot->seconds);
+	if (start_index == DARRAY_INVALID) {
+		pthread_mutex_unlock(&context->packet_mutex);
+		obs_log(LOG_WARNING, "replay slot '%s' has no packets buffered yet", slot->name);
+		return;
+	}
+
+	start_dts_usec = context->packet_buffer.array[start_index].dts_usec;
+	end_dts_usec = context->latest_dts_usec;
+
+	for (size_t i = start_index; i < context->packet_buffer.num; i++) {
+		struct replay_packet_entry *entry = &context->packet_buffer.array[i];
+
+		bytes += entry->size;
+		if (entry->packet.type == OBS_ENCODER_VIDEO)
+			video_packets++;
+		else
+			audio_packets++;
+	}
+
+	pthread_mutex_unlock(&context->packet_mutex);
+
+	obs_log(LOG_INFO,
+		"replay slot '%s' ready: packets=%zu video=%zu audio=%zu bytes=%llu span=%.2f sec (writer not implemented yet)",
+		slot->name, video_packets + audio_packets, video_packets, audio_packets, (unsigned long long)bytes,
+		(double)(end_dts_usec - start_dts_usec) / (double)USEC_PER_SEC);
+}
+
+static void log_master_buffer_summary(struct multi_replay_output *context, const char *label)
+{
+	size_t packet_count = 0;
+	uint64_t bytes = 0;
+	uint64_t trimmed = 0;
+	double span_sec = 0.0;
+
+	pthread_mutex_lock(&context->packet_mutex);
+
+	packet_count = context->packet_buffer.num;
+	bytes = context->buffered_bytes;
+	trimmed = context->trimmed_packets;
+	if (context->has_packets)
+		span_sec = (double)(context->latest_dts_usec - context->oldest_dts_usec) / (double)USEC_PER_SEC;
+
+	pthread_mutex_unlock(&context->packet_mutex);
+
+	obs_log(LOG_INFO, "%s master_buffer_packets=%zu bytes=%llu span=%.2f sec trimmed=%llu", label, packet_count,
+		(unsigned long long)bytes, span_sec, (unsigned long long)trimmed);
+}
+
 static const char *multi_replay_output_get_name(void *type_data)
 {
 	UNUSED_PARAMETER(type_data);
@@ -87,6 +385,16 @@ static void *multi_replay_output_create(obs_data_t *settings, obs_output_t *outp
 
 	struct multi_replay_output *context = bzalloc(sizeof(*context));
 	context->output = output;
+	da_init(context->packet_buffer);
+
+	if (pthread_mutex_init(&context->packet_mutex, NULL) != 0) {
+		obs_log(LOG_ERROR, "multi replay output failed to create packet buffer mutex");
+		da_free(context->packet_buffer);
+		bfree(context);
+		return NULL;
+	}
+
+	context->packet_mutex_initialized = true;
 
 	obs_log(LOG_INFO, "multi replay output created");
 
@@ -96,6 +404,10 @@ static void *multi_replay_output_create(obs_data_t *settings, obs_output_t *outp
 static void multi_replay_output_destroy(void *data)
 {
 	struct multi_replay_output *context = data;
+
+	clear_packet_buffer(context);
+	if (context->packet_mutex_initialized)
+		pthread_mutex_destroy(&context->packet_mutex);
 
 	obs_log(LOG_INFO, "multi replay output destroyed");
 
@@ -123,8 +435,9 @@ static bool multi_replay_output_start(void *data)
 		return false;
 	}
 
+	clear_packet_buffer(context);
+
 	context->active = true;
-	context->packets_logged = 0;
 	context->video_packets = 0;
 
 	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++)
@@ -154,6 +467,7 @@ static void multi_replay_output_stop(void *data, uint64_t ts)
 	obs_log(LOG_INFO, "multi replay output stopped: video=%llu",
 		(unsigned long long)context->video_packets);
 	log_audio_counts("multi replay output stopped:", context->audio_packets);
+	log_master_buffer_summary(context, "multi replay output stopped:");
 }
 
 static void multi_replay_output_data(void *data, struct encoder_packet *packet)
@@ -169,18 +483,7 @@ static void multi_replay_output_data(void *data, struct encoder_packet *packet)
 		context->audio_packets[packet->track_idx]++;
 	}
 
-	if (context->packets_logged < MULTI_REPLAY_PACKET_LOG_LIMIT) {
-		obs_log(LOG_INFO,
-			"multi replay packet: type=%s track=%zu keyframe=%s dts_usec=%lld pts=%lld dts=%lld size=%zu",
-			packet_type_name(packet), packet->track_idx, packet->keyframe ? "yes" : "no",
-			(long long)packet->dts_usec, (long long)packet->pts, (long long)packet->dts,
-			packet->size);
-
-		context->packets_logged++;
-
-		if (context->packets_logged == MULTI_REPLAY_PACKET_LOG_LIMIT)
-			obs_log(LOG_INFO, "multi replay packet log limit reached");
-	}
+	store_packet_in_buffer(context, packet);
 }
 
 static struct obs_output_info multi_replay_output_info = {
@@ -449,6 +752,27 @@ static void toggle_multi_replay_buffer_menu_item_clicked(void *private_data)
 	start_multi_replay_output_from_replay_buffer();
 }
 
+static void save_30_second_replay_menu_item_clicked(void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+
+	log_replay_slot_summary(0);
+}
+
+static void save_60_second_replay_menu_item_clicked(void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+
+	log_replay_slot_summary(1);
+}
+
+static void save_120_second_replay_menu_item_clicked(void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+
+	log_replay_slot_summary(2);
+}
+
 static void frontend_event_callback(enum obs_frontend_event event, void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
@@ -477,6 +801,12 @@ bool obs_module_load(void)
 	obs_frontend_add_event_callback(frontend_event_callback, NULL);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Start/Stop", toggle_multi_replay_buffer_menu_item_clicked,
 					 NULL);
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save 30s", save_30_second_replay_menu_item_clicked,
+					 NULL);
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save 60s", save_60_second_replay_menu_item_clicked,
+					 NULL);
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save 120s", save_120_second_replay_menu_item_clicked,
+					 NULL);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Test", test_menu_item_clicked, NULL);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Toggle Packet Logger", toggle_packet_logger_menu_item_clicked,
 					 NULL);
@@ -485,6 +815,7 @@ bool obs_module_load(void)
 	obs_log(LOG_INFO, "test output registered");
 	obs_log(LOG_INFO, "OBS replay buffer event callback registered");
 	obs_log(LOG_INFO, "multi replay buffer tools menu item registered");
+	obs_log(LOG_INFO, "multi replay buffer save slot menu items registered");
 	obs_log(LOG_INFO, "test tools menu item registered");
 	obs_log(LOG_INFO, "packet logger tools menu item registered");
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
