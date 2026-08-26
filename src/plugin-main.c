@@ -72,6 +72,13 @@ struct replay_slot_config {
 
 typedef DARRAY(struct encoder_packet) mux_packet_array_t;
 
+struct save_job {
+	obs_output_t *output;
+	const struct replay_slot_config *slot;
+	mux_packet_array_t source_packets;
+	struct dstr path;
+};
+
 struct test_output {
 	obs_output_t *output;
 };
@@ -97,15 +104,28 @@ static const struct replay_slot_config replay_slots[] = {
 	{"120 seconds", 120},
 };
 
+static const size_t replay_slot_indices[] = {0, 1, 2};
+
 static obs_output_t *multi_replay_output;
 static obs_output_t *packet_logger_output;
 static size_t packet_logger_packets_logged;
 static uint64_t packet_logger_video_packets;
 static uint64_t packet_logger_audio_packets[MAX_OUTPUT_AUDIO_ENCODERS];
+static obs_hotkey_id save_slot_hotkeys[3] = {
+	OBS_INVALID_HOTKEY_ID,
+	OBS_INVALID_HOTKEY_ID,
+	OBS_INVALID_HOTKEY_ID,
+};
+static obs_hotkey_id save_all_hotkey = OBS_INVALID_HOTKEY_ID;
+static bool save_threads_mutex_initialized;
+static pthread_mutex_t save_threads_mutex;
+static DARRAY(pthread_t) save_threads;
 
 static void copy_replay_buffer_encoders(obs_output_t *target_output, obs_output_t *source_output);
 static void release_multi_replay_output(void);
 static bool start_multi_replay_output_from_replay_buffer(void);
+static void queue_replay_slot_save(size_t slot_index);
+static void queue_all_replay_slot_saves(void);
 
 static const char *packet_type_name(const struct encoder_packet *pkt)
 {
@@ -821,13 +841,71 @@ cleanup:
 	return success;
 }
 
-static void save_replay_slot(size_t slot_index)
+static void cleanup_save_job(struct save_job *job)
+{
+	if (!job)
+		return;
+
+	release_mux_packet_array(&job->source_packets);
+	dstr_free(&job->path);
+
+	if (job->output)
+		obs_output_release(job->output);
+
+	bfree(job);
+}
+
+static void remember_save_thread(pthread_t thread)
+{
+	if (!save_threads_mutex_initialized)
+		return;
+
+	pthread_mutex_lock(&save_threads_mutex);
+	da_push_back(save_threads, &thread);
+	pthread_mutex_unlock(&save_threads_mutex);
+}
+
+static void *save_replay_slot_thread(void *data)
+{
+	struct save_job *job = data;
+
+	obs_log(LOG_INFO, "background save started for replay slot '%s' to '%s'", job->slot->name, job->path.array);
+
+	if (write_replay_slot_file(job->output, job->slot, &job->source_packets, job->path.array))
+		obs_log(LOG_INFO, "saved replay slot '%s' to '%s'", job->slot->name, job->path.array);
+	else
+		obs_log(LOG_WARNING, "failed to save replay slot '%s' to '%s'", job->slot->name, job->path.array);
+
+	cleanup_save_job(job);
+	return NULL;
+}
+
+static void wait_for_save_threads(void)
+{
+	DARRAY(pthread_t) threads;
+
+	if (!save_threads_mutex_initialized)
+		return;
+
+	da_init(threads);
+
+	pthread_mutex_lock(&save_threads_mutex);
+	da_move(threads, save_threads);
+	pthread_mutex_unlock(&save_threads_mutex);
+
+	for (size_t i = 0; i < threads.num; i++)
+		pthread_join(threads.array[i], NULL);
+
+	da_free(threads);
+}
+
+static void queue_replay_slot_save(size_t slot_index)
 {
 	obs_output_t *output = NULL;
 	struct multi_replay_output *context = NULL;
 	const struct replay_slot_config *slot = NULL;
-	mux_packet_array_t source_packets;
-	struct dstr path = {0};
+	struct save_job *job = NULL;
+	pthread_t thread;
 	uint64_t bytes = 0;
 	size_t video_packets = 0;
 	size_t audio_packets = 0;
@@ -850,31 +928,49 @@ static void save_replay_slot(size_t slot_index)
 		goto cleanup;
 
 	slot = &replay_slots[slot_index];
-	da_init(source_packets);
-
-	if (!snapshot_replay_slot_packets(context, slot, &source_packets, &bytes, &video_packets, &audio_packets,
-					  &span_sec))
-		goto cleanup_packets;
-
-	obs_log(LOG_INFO, "saving replay slot '%s': packets=%zu video=%zu audio=%zu bytes=%llu span=%.2f sec",
-		slot->name, source_packets.num, video_packets, audio_packets, (unsigned long long)bytes, span_sec);
-
-	if (!generate_replay_slot_path(slot, &path)) {
-		obs_log(LOG_WARNING, "failed to generate output path for replay slot '%s'", slot->name);
-		goto cleanup_packets;
+	if (!save_threads_mutex_initialized) {
+		obs_log(LOG_WARNING, "cannot save replay slot '%s' because background save tracking is not ready",
+			slot->name);
+		goto cleanup;
 	}
 
-	if (write_replay_slot_file(output, slot, &source_packets, path.array))
-		obs_log(LOG_INFO, "saved replay slot '%s' to '%s'", slot->name, path.array);
-	else
-		obs_log(LOG_WARNING, "failed to save replay slot '%s' to '%s'", slot->name, path.array);
+	job = bzalloc(sizeof(*job));
+	job->output = output;
+	output = NULL;
+	job->slot = slot;
+	da_init(job->source_packets);
 
-	dstr_free(&path);
+	if (!snapshot_replay_slot_packets(context, slot, &job->source_packets, &bytes, &video_packets, &audio_packets,
+					  &span_sec))
+		goto cleanup_job;
 
-cleanup_packets:
-	release_mux_packet_array(&source_packets);
+	obs_log(LOG_INFO, "queueing replay slot '%s': packets=%zu video=%zu audio=%zu bytes=%llu span=%.2f sec",
+		slot->name, job->source_packets.num, video_packets, audio_packets, (unsigned long long)bytes, span_sec);
+
+	if (!generate_replay_slot_path(slot, &job->path)) {
+		obs_log(LOG_WARNING, "failed to generate output path for replay slot '%s'", slot->name);
+		goto cleanup_job;
+	}
+
+	if (pthread_create(&thread, NULL, save_replay_slot_thread, job) != 0) {
+		obs_log(LOG_WARNING, "failed to create background save thread for replay slot '%s'", slot->name);
+		goto cleanup_job;
+	}
+
+	remember_save_thread(thread);
+	return;
+
+cleanup_job:
+	cleanup_save_job(job);
 cleanup:
-	obs_output_release(output);
+	if (output)
+		obs_output_release(output);
+}
+
+static void queue_all_replay_slot_saves(void)
+{
+	for (size_t i = 0; i < replay_slot_count(); i++)
+		queue_replay_slot_save(i);
 }
 
 static void log_master_buffer_summary(struct multi_replay_output *context, const char *label)
@@ -1282,21 +1378,80 @@ static void save_30_second_replay_menu_item_clicked(void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
 
-	save_replay_slot(0);
+	queue_replay_slot_save(0);
 }
 
 static void save_60_second_replay_menu_item_clicked(void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
 
-	save_replay_slot(1);
+	queue_replay_slot_save(1);
 }
 
 static void save_120_second_replay_menu_item_clicked(void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
 
-	save_replay_slot(2);
+	queue_replay_slot_save(2);
+}
+
+static void save_all_replays_menu_item_clicked(void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+
+	queue_all_replay_slot_saves();
+}
+
+static void save_slot_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	const size_t *slot_index = data;
+
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+
+	if (pressed && slot_index)
+		queue_replay_slot_save(*slot_index);
+}
+
+static void save_all_hotkey_callback(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(data);
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+
+	if (pressed)
+		queue_all_replay_slot_saves();
+}
+
+static void register_save_hotkeys(void)
+{
+	save_slot_hotkeys[0] = obs_hotkey_register_frontend("MultiReplayBuffer.Save30s",
+							    "Multi Replay Buffer: Save 30 seconds",
+							    save_slot_hotkey, (void *)&replay_slot_indices[0]);
+	save_slot_hotkeys[1] = obs_hotkey_register_frontend("MultiReplayBuffer.Save60s",
+							    "Multi Replay Buffer: Save 60 seconds",
+							    save_slot_hotkey, (void *)&replay_slot_indices[1]);
+	save_slot_hotkeys[2] = obs_hotkey_register_frontend("MultiReplayBuffer.Save120s",
+							    "Multi Replay Buffer: Save 120 seconds",
+							    save_slot_hotkey, (void *)&replay_slot_indices[2]);
+	save_all_hotkey = obs_hotkey_register_frontend("MultiReplayBuffer.SaveAll",
+						       "Multi Replay Buffer: Save all slots",
+						       save_all_hotkey_callback, NULL);
+}
+
+static void unregister_save_hotkeys(void)
+{
+	for (size_t i = 0; i < replay_slot_count(); i++) {
+		if (save_slot_hotkeys[i] != OBS_INVALID_HOTKEY_ID) {
+			obs_hotkey_unregister(save_slot_hotkeys[i]);
+			save_slot_hotkeys[i] = OBS_INVALID_HOTKEY_ID;
+		}
+	}
+
+	if (save_all_hotkey != OBS_INVALID_HOTKEY_ID) {
+		obs_hotkey_unregister(save_all_hotkey);
+		save_all_hotkey = OBS_INVALID_HOTKEY_ID;
+	}
 }
 
 static void frontend_event_callback(enum obs_frontend_event event, void *private_data)
@@ -1324,6 +1479,12 @@ bool obs_module_load(void)
 {
 	obs_register_output(&multi_replay_output_info);
 	obs_register_output(&test_output_info);
+	da_init(save_threads);
+	if (pthread_mutex_init(&save_threads_mutex, NULL) == 0)
+		save_threads_mutex_initialized = true;
+	else
+		obs_log(LOG_WARNING, "failed to create background save thread list mutex");
+
 	obs_frontend_add_event_callback(frontend_event_callback, NULL);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Start/Stop", toggle_multi_replay_buffer_menu_item_clicked,
 					 NULL);
@@ -1333,15 +1494,18 @@ bool obs_module_load(void)
 					 NULL);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save 120s", save_120_second_replay_menu_item_clicked,
 					 NULL);
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save All", save_all_replays_menu_item_clicked, NULL);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Test", test_menu_item_clicked, NULL);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Toggle Packet Logger", toggle_packet_logger_menu_item_clicked,
 					 NULL);
+	register_save_hotkeys();
 
 	obs_log(LOG_INFO, "multi replay output registered");
 	obs_log(LOG_INFO, "test output registered");
 	obs_log(LOG_INFO, "OBS replay buffer event callback registered");
 	obs_log(LOG_INFO, "multi replay buffer tools menu item registered");
 	obs_log(LOG_INFO, "multi replay buffer save slot menu items registered");
+	obs_log(LOG_INFO, "multi replay buffer save hotkeys registered");
 	obs_log(LOG_INFO, "test tools menu item registered");
 	obs_log(LOG_INFO, "packet logger tools menu item registered");
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
@@ -1350,8 +1514,15 @@ bool obs_module_load(void)
 
 void obs_module_unload(void)
 {
+	unregister_save_hotkeys();
 	obs_frontend_remove_event_callback(frontend_event_callback, NULL);
 	release_multi_replay_output();
 	detach_replay_packet_logger();
+	wait_for_save_threads();
+	if (save_threads_mutex_initialized) {
+		pthread_mutex_destroy(&save_threads_mutex);
+		save_threads_mutex_initialized = false;
+	}
+	da_free(save_threads);
 	obs_log(LOG_INFO, "plugin unloaded");
 }
