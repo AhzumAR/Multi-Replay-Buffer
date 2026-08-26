@@ -27,10 +27,16 @@ OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
 #define TEST_OUTPUT_ID "multi_replay_buffer_test_output"
+#define PACKET_LOG_LIMIT 24
 
 struct test_output {
 	obs_output_t *output;
 };
+
+static obs_output_t *packet_logger_output;
+static size_t packet_logger_packets_logged;
+static uint64_t packet_logger_video_packets;
+static uint64_t packet_logger_audio_packets[MAX_OUTPUT_AUDIO_ENCODERS];
 
 static const char *test_output_get_name(void *type_data)
 {
@@ -104,6 +110,88 @@ static struct obs_output_info test_output_info = {
 	.stop = test_output_stop,
 };
 
+static void replay_packet_logger(obs_output_t *output, struct encoder_packet *pkt, struct encoder_packet_time *pkt_time,
+				 void *param)
+{
+	UNUSED_PARAMETER(output);
+	UNUSED_PARAMETER(pkt_time);
+	UNUSED_PARAMETER(param);
+
+	if (!pkt)
+		return;
+
+	if (pkt->type == OBS_ENCODER_VIDEO) {
+		packet_logger_video_packets++;
+	} else if (pkt->track_idx < MAX_OUTPUT_AUDIO_ENCODERS) {
+		packet_logger_audio_packets[pkt->track_idx]++;
+	}
+
+	if (packet_logger_packets_logged < PACKET_LOG_LIMIT) {
+		const char *type = pkt->type == OBS_ENCODER_VIDEO ? "video" : "audio";
+		const char *keyframe = pkt->keyframe ? "yes" : "no";
+
+		obs_log(LOG_INFO,
+			"packet logger: type=%s track=%zu keyframe=%s dts_usec=%lld pts=%lld dts=%lld size=%zu",
+			type, pkt->track_idx, keyframe, (long long)pkt->dts_usec, (long long)pkt->pts,
+			(long long)pkt->dts, pkt->size);
+
+		packet_logger_packets_logged++;
+
+		if (packet_logger_packets_logged == PACKET_LOG_LIMIT)
+			obs_log(LOG_INFO, "packet logger: packet log limit reached");
+	}
+}
+
+static void detach_replay_packet_logger(void)
+{
+	if (!packet_logger_output)
+		return;
+
+	obs_output_remove_packet_callback(packet_logger_output, replay_packet_logger, NULL);
+
+	obs_log(LOG_INFO,
+		"packet logger detached: video=%llu audio_tracks=[%llu,%llu,%llu,%llu,%llu,%llu]",
+		(unsigned long long)packet_logger_video_packets,
+		(unsigned long long)packet_logger_audio_packets[0],
+		(unsigned long long)packet_logger_audio_packets[1],
+		(unsigned long long)packet_logger_audio_packets[2],
+		(unsigned long long)packet_logger_audio_packets[3],
+		(unsigned long long)packet_logger_audio_packets[4],
+		(unsigned long long)packet_logger_audio_packets[5]);
+
+	obs_output_release(packet_logger_output);
+	packet_logger_output = NULL;
+}
+
+static void toggle_packet_logger_menu_item_clicked(void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+
+	if (packet_logger_output) {
+		detach_replay_packet_logger();
+		return;
+	}
+
+	obs_output_t *output = obs_frontend_get_replay_buffer_output();
+	if (!output) {
+		obs_log(LOG_WARNING, "packet logger could not attach because no replay buffer output exists");
+		return;
+	}
+
+	packet_logger_output = output;
+	packet_logger_packets_logged = 0;
+	packet_logger_video_packets = 0;
+
+	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++)
+		packet_logger_audio_packets[i] = 0;
+
+	obs_output_add_packet_callback(packet_logger_output, replay_packet_logger, NULL);
+
+	obs_log(LOG_INFO, "packet logger attached to replay buffer output '%s' (active=%s)",
+		obs_output_get_name(packet_logger_output),
+		obs_output_active(packet_logger_output) ? "yes" : "no");
+}
+
 static void test_menu_item_clicked(void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
@@ -133,14 +221,18 @@ bool obs_module_load(void)
 {
 	obs_register_output(&test_output_info);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Test", test_menu_item_clicked, NULL);
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Toggle Packet Logger", toggle_packet_logger_menu_item_clicked,
+					 NULL);
 
 	obs_log(LOG_INFO, "test output registered");
 	obs_log(LOG_INFO, "test tools menu item registered");
+	obs_log(LOG_INFO, "packet logger tools menu item registered");
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 	return true;
 }
 
 void obs_module_unload(void)
 {
+	detach_replay_packet_logger();
 	obs_log(LOG_INFO, "plugin unloaded");
 }
