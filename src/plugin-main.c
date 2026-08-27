@@ -20,6 +20,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-module.h>
 #include <media-io/audio-io.h>
 #include <media-io/video-io.h>
+#include "multi-replay-settings.h"
 #include <plugin-support.h>
 #include <util/bmem.h>
 #include <util/c99defs.h>
@@ -40,6 +41,8 @@ OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 #define PACKET_LOG_LIMIT 24
 #define USEC_PER_SEC 1000000LL
 #define MULTI_REPLAY_CONFIG_SECTION "MultiReplayBuffer"
+#define MIN_REPLAY_SLOT_SECONDS 5
+#define MAX_REPLAY_SLOT_SECONDS 1800
 #ifdef _WIN32
 #define FFMPEG_MUX_EXE "obs-ffmpeg-mux.exe"
 #else
@@ -69,8 +72,10 @@ struct replay_packet_entry {
 
 struct replay_slot_config {
 	const char *name;
-	const char *config_key;
-	int seconds;
+	const char *enabled_config_key;
+	const char *legacy_enabled_config_key;
+	const char *seconds_config_key;
+	int default_seconds;
 };
 
 typedef DARRAY(struct encoder_packet) mux_packet_array_t;
@@ -102,9 +107,9 @@ struct multi_replay_output {
 };
 
 static const struct replay_slot_config replay_slots[] = {
-	{"30 seconds", "Slot30Enabled", 30},
-	{"60 seconds", "Slot60Enabled", 60},
-	{"120 seconds", "Slot120Enabled", 120},
+	{"Slot 1", "Slot1Enabled", "Slot30Enabled", "Slot1Seconds", 30},
+	{"Slot 2", "Slot2Enabled", "Slot60Enabled", "Slot2Seconds", 60},
+	{"Slot 3", "Slot3Enabled", "Slot120Enabled", "Slot3Seconds", 120},
 };
 
 static const size_t replay_slot_indices[] = {0, 1, 2};
@@ -121,6 +126,7 @@ static obs_hotkey_id save_slot_hotkeys[3] = {
 };
 static obs_hotkey_id save_all_hotkey = OBS_INVALID_HOTKEY_ID;
 static bool replay_slot_enabled[3] = {true, true, true};
+static int replay_slot_seconds[3] = {30, 60, 120};
 static bool replay_slot_settings_mutex_initialized;
 static pthread_mutex_t replay_slot_settings_mutex;
 static bool save_threads_mutex_initialized;
@@ -155,12 +161,35 @@ static void log_audio_counts(const char *label, const uint64_t *audio_packets)
 		(unsigned long long)audio_packets[5]);
 }
 
-static size_t replay_slot_count(void)
+size_t multi_replay_get_slot_count(void)
 {
 	return sizeof(replay_slots) / sizeof(replay_slots[0]);
 }
 
-static bool replay_slot_is_enabled(size_t slot_index)
+static size_t replay_slot_count(void)
+{
+	return multi_replay_get_slot_count();
+}
+
+const char *multi_replay_get_slot_name(size_t slot_index)
+{
+	if (slot_index >= replay_slot_count())
+		return "";
+
+	return replay_slots[slot_index].name;
+}
+
+static int clamp_replay_slot_seconds(int seconds)
+{
+	if (seconds < MIN_REPLAY_SLOT_SECONDS)
+		return MIN_REPLAY_SLOT_SECONDS;
+	if (seconds > MAX_REPLAY_SLOT_SECONDS)
+		return MAX_REPLAY_SLOT_SECONDS;
+
+	return seconds;
+}
+
+bool multi_replay_get_slot_enabled(size_t slot_index)
 {
 	bool enabled = false;
 
@@ -177,6 +206,28 @@ static bool replay_slot_is_enabled(size_t slot_index)
 	return enabled;
 }
 
+static bool replay_slot_is_enabled(size_t slot_index)
+{
+	return multi_replay_get_slot_enabled(slot_index);
+}
+
+int multi_replay_get_slot_seconds(size_t slot_index)
+{
+	int seconds = 0;
+
+	if (slot_index >= replay_slot_count())
+		return 0;
+
+	if (!replay_slot_settings_mutex_initialized)
+		return replay_slot_seconds[slot_index];
+
+	pthread_mutex_lock(&replay_slot_settings_mutex);
+	seconds = replay_slot_seconds[slot_index];
+	pthread_mutex_unlock(&replay_slot_settings_mutex);
+
+	return seconds;
+}
+
 static int max_replay_slot_duration_sec(void)
 {
 	int max_seconds = 0;
@@ -188,8 +239,8 @@ static int max_replay_slot_duration_sec(void)
 		if (!replay_slot_enabled[i])
 			continue;
 
-		if (replay_slots[i].seconds > max_seconds)
-			max_seconds = replay_slots[i].seconds;
+		if (replay_slot_seconds[i] > max_seconds)
+			max_seconds = replay_slot_seconds[i];
 	}
 
 	if (replay_slot_settings_mutex_initialized)
@@ -198,7 +249,7 @@ static int max_replay_slot_duration_sec(void)
 	return max_seconds;
 }
 
-static void set_replay_slot_enabled(size_t slot_index, bool enabled)
+static void set_replay_slot_settings(size_t slot_index, bool enabled, int seconds)
 {
 	if (slot_index >= replay_slot_count())
 		return;
@@ -207,6 +258,7 @@ static void set_replay_slot_enabled(size_t slot_index, bool enabled)
 		pthread_mutex_lock(&replay_slot_settings_mutex);
 
 	replay_slot_enabled[slot_index] = enabled;
+	replay_slot_seconds[slot_index] = clamp_replay_slot_seconds(seconds);
 
 	if (replay_slot_settings_mutex_initialized)
 		pthread_mutex_unlock(&replay_slot_settings_mutex);
@@ -219,9 +271,12 @@ static void save_replay_slot_settings(void)
 	if (!config)
 		return;
 
-	for (size_t i = 0; i < replay_slot_count(); i++)
-		config_set_bool(config, MULTI_REPLAY_CONFIG_SECTION, replay_slots[i].config_key,
+	for (size_t i = 0; i < replay_slot_count(); i++) {
+		config_set_bool(config, MULTI_REPLAY_CONFIG_SECTION, replay_slots[i].enabled_config_key,
 				replay_slot_is_enabled(i));
+		config_set_int(config, MULTI_REPLAY_CONFIG_SECTION, replay_slots[i].seconds_config_key,
+			       multi_replay_get_slot_seconds(i));
+	}
 
 	config_save_safe(config, "tmp", NULL);
 }
@@ -234,39 +289,55 @@ static void load_replay_slot_settings(void)
 		return;
 
 	for (size_t i = 0; i < replay_slot_count(); i++) {
-		config_set_default_bool(config, MULTI_REPLAY_CONFIG_SECTION, replay_slots[i].config_key, true);
-		set_replay_slot_enabled(i, config_get_bool(config, MULTI_REPLAY_CONFIG_SECTION,
-							   replay_slots[i].config_key));
+		bool enabled = true;
+
+		config_set_default_bool(config, MULTI_REPLAY_CONFIG_SECTION, replay_slots[i].enabled_config_key, true);
+		config_set_default_int(config, MULTI_REPLAY_CONFIG_SECTION, replay_slots[i].seconds_config_key,
+				       replay_slots[i].default_seconds);
+
+		if (config_has_user_value(config, MULTI_REPLAY_CONFIG_SECTION, replay_slots[i].enabled_config_key))
+			enabled = config_get_bool(config, MULTI_REPLAY_CONFIG_SECTION, replay_slots[i].enabled_config_key);
+		else if (config_has_user_value(config, MULTI_REPLAY_CONFIG_SECTION,
+					       replay_slots[i].legacy_enabled_config_key))
+			enabled = config_get_bool(config, MULTI_REPLAY_CONFIG_SECTION,
+						  replay_slots[i].legacy_enabled_config_key);
+
+		set_replay_slot_settings(i, enabled,
+					 (int)config_get_int(config, MULTI_REPLAY_CONFIG_SECTION,
+							     replay_slots[i].seconds_config_key));
 	}
 }
 
-static void update_replay_slot_enabled(size_t slot_index, bool enabled)
+void multi_replay_set_slot_settings(size_t slot_index, bool enabled, int seconds)
 {
 	if (slot_index >= replay_slot_count())
 		return;
 
-	set_replay_slot_enabled(slot_index, enabled);
+	set_replay_slot_settings(slot_index, enabled, seconds);
 	save_replay_slot_settings();
 
-	obs_log(LOG_INFO, "replay slot '%s' %s", replay_slots[slot_index].name, enabled ? "enabled" : "disabled");
+	obs_log(LOG_INFO, "replay slot '%s' %s at %d seconds", replay_slots[slot_index].name,
+		enabled ? "enabled" : "disabled", multi_replay_get_slot_seconds(slot_index));
 }
 
-static void toggle_replay_slot_enabled(size_t slot_index)
+static size_t replay_slot_index_from_config(const struct replay_slot_config *slot)
 {
-	if (slot_index >= replay_slot_count())
-		return;
+	for (size_t i = 0; i < replay_slot_count(); i++) {
+		if (slot == &replay_slots[i])
+			return i;
+	}
 
-	update_replay_slot_enabled(slot_index, !replay_slot_is_enabled(slot_index));
+	return DARRAY_INVALID;
 }
 
-static void update_all_replay_slots_enabled(bool enabled)
+static int replay_slot_config_seconds(const struct replay_slot_config *slot)
 {
-	for (size_t i = 0; i < replay_slot_count(); i++)
-		set_replay_slot_enabled(i, enabled);
+	const size_t slot_index = replay_slot_index_from_config(slot);
 
-	save_replay_slot_settings();
+	if (slot_index == DARRAY_INVALID)
+		return MIN_REPLAY_SLOT_SECONDS;
 
-	obs_log(LOG_INFO, "all replay slots %s", enabled ? "enabled" : "disabled");
+	return multi_replay_get_slot_seconds(slot_index);
 }
 
 static void copy_encoder_packet(struct encoder_packet *dst, const struct encoder_packet *src)
@@ -522,7 +593,8 @@ static bool generate_replay_slot_path(const struct replay_slot_config *slot, str
 	struct dstr ext;
 	dstr_init_copy(&ext, dot);
 	dstr_resize(path, extstart);
-	dstr_catf(path, allow_spaces ? " Multi Replay Buffer %ds" : "_Multi_Replay_Buffer_%ds", slot->seconds);
+	dstr_catf(path, allow_spaces ? " Multi Replay Buffer %ds" : "_Multi_Replay_Buffer_%ds",
+		  replay_slot_config_seconds(slot));
 	dstr_cat_dstr(path, &ext);
 	dstr_free(&ext);
 
@@ -547,7 +619,7 @@ static bool snapshot_replay_slot_packets(struct multi_replay_output *context, co
 
 	pthread_mutex_lock(&context->packet_mutex);
 
-	start_index = find_replay_slot_start_locked(context, slot->seconds);
+	start_index = find_replay_slot_start_locked(context, replay_slot_config_seconds(slot));
 	if (start_index == DARRAY_INVALID) {
 		pthread_mutex_unlock(&context->packet_mutex);
 		obs_log(LOG_WARNING, "replay slot '%s' has no packets buffered yet", slot->name);
@@ -1502,21 +1574,21 @@ static void toggle_multi_replay_buffer_menu_item_clicked(void *private_data)
 	start_multi_replay_output_from_replay_buffer();
 }
 
-static void save_30_second_replay_menu_item_clicked(void *private_data)
+static void save_slot_1_replay_menu_item_clicked(void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
 
 	queue_replay_slot_save(0);
 }
 
-static void save_60_second_replay_menu_item_clicked(void *private_data)
+static void save_slot_2_replay_menu_item_clicked(void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
 
 	queue_replay_slot_save(1);
 }
 
-static void save_120_second_replay_menu_item_clicked(void *private_data)
+static void save_slot_3_replay_menu_item_clicked(void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
 
@@ -1530,39 +1602,11 @@ static void save_all_replays_menu_item_clicked(void *private_data)
 	queue_all_replay_slot_saves();
 }
 
-static void toggle_30_second_replay_slot_menu_item_clicked(void *private_data)
+static void settings_menu_item_clicked(void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
 
-	toggle_replay_slot_enabled(0);
-}
-
-static void toggle_60_second_replay_slot_menu_item_clicked(void *private_data)
-{
-	UNUSED_PARAMETER(private_data);
-
-	toggle_replay_slot_enabled(1);
-}
-
-static void toggle_120_second_replay_slot_menu_item_clicked(void *private_data)
-{
-	UNUSED_PARAMETER(private_data);
-
-	toggle_replay_slot_enabled(2);
-}
-
-static void enable_all_replay_slots_menu_item_clicked(void *private_data)
-{
-	UNUSED_PARAMETER(private_data);
-
-	update_all_replay_slots_enabled(true);
-}
-
-static void disable_all_replay_slots_menu_item_clicked(void *private_data)
-{
-	UNUSED_PARAMETER(private_data);
-
-	update_all_replay_slots_enabled(false);
+	multi_replay_open_settings_dialog();
 }
 
 static void save_slot_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
@@ -1588,14 +1632,14 @@ static void save_all_hotkey_callback(void *data, obs_hotkey_id id, obs_hotkey_t 
 
 static void register_save_hotkeys(void)
 {
-	save_slot_hotkeys[0] = obs_hotkey_register_frontend("MultiReplayBuffer.Save30s",
-							    "Multi Replay Buffer: Save 30 seconds",
+	save_slot_hotkeys[0] = obs_hotkey_register_frontend("MultiReplayBuffer.SaveSlot1",
+							    "Multi Replay Buffer: Save Slot 1",
 							    save_slot_hotkey, (void *)&replay_slot_indices[0]);
-	save_slot_hotkeys[1] = obs_hotkey_register_frontend("MultiReplayBuffer.Save60s",
-							    "Multi Replay Buffer: Save 60 seconds",
+	save_slot_hotkeys[1] = obs_hotkey_register_frontend("MultiReplayBuffer.SaveSlot2",
+							    "Multi Replay Buffer: Save Slot 2",
 							    save_slot_hotkey, (void *)&replay_slot_indices[1]);
-	save_slot_hotkeys[2] = obs_hotkey_register_frontend("MultiReplayBuffer.Save120s",
-							    "Multi Replay Buffer: Save 120 seconds",
+	save_slot_hotkeys[2] = obs_hotkey_register_frontend("MultiReplayBuffer.SaveSlot3",
+							    "Multi Replay Buffer: Save Slot 3",
 							    save_slot_hotkey, (void *)&replay_slot_indices[2]);
 	save_all_hotkey = obs_hotkey_register_frontend("MultiReplayBuffer.SaveAll",
 						       "Multi Replay Buffer: Save all slots",
@@ -1660,25 +1704,16 @@ bool obs_module_load(void)
 		obs_log(LOG_WARNING, "failed to create background save thread list mutex");
 
 	obs_frontend_add_event_callback(frontend_event_callback, NULL);
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Settings", settings_menu_item_clicked, NULL);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Start/Stop", toggle_multi_replay_buffer_menu_item_clicked,
 					 NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save 30s", save_30_second_replay_menu_item_clicked,
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save Slot 1", save_slot_1_replay_menu_item_clicked,
 					 NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save 60s", save_60_second_replay_menu_item_clicked,
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save Slot 2", save_slot_2_replay_menu_item_clicked,
 					 NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save 120s", save_120_second_replay_menu_item_clicked,
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save Slot 3", save_slot_3_replay_menu_item_clicked,
 					 NULL);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save All", save_all_replays_menu_item_clicked, NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Toggle 30s Slot",
-					 toggle_30_second_replay_slot_menu_item_clicked, NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Toggle 60s Slot",
-					 toggle_60_second_replay_slot_menu_item_clicked, NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Toggle 120s Slot",
-					 toggle_120_second_replay_slot_menu_item_clicked, NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Enable All Slots",
-					 enable_all_replay_slots_menu_item_clicked, NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Disable All Slots",
-					 disable_all_replay_slots_menu_item_clicked, NULL);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Test", test_menu_item_clicked, NULL);
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer Toggle Packet Logger", toggle_packet_logger_menu_item_clicked,
 					 NULL);
@@ -1690,10 +1725,10 @@ bool obs_module_load(void)
 	obs_log(LOG_INFO, "multi replay buffer tools menu item registered");
 	obs_log(LOG_INFO, "multi replay buffer save slot menu items registered");
 	obs_log(LOG_INFO, "multi replay buffer save hotkeys registered");
-	obs_log(LOG_INFO, "multi replay buffer slot states: 30s=%s 60s=%s 120s=%s",
-		replay_slot_is_enabled(0) ? "enabled" : "disabled",
-		replay_slot_is_enabled(1) ? "enabled" : "disabled",
-		replay_slot_is_enabled(2) ? "enabled" : "disabled");
+	obs_log(LOG_INFO, "multi replay buffer slot states: slot1=%s/%ds slot2=%s/%ds slot3=%s/%ds",
+		replay_slot_is_enabled(0) ? "enabled" : "disabled", multi_replay_get_slot_seconds(0),
+		replay_slot_is_enabled(1) ? "enabled" : "disabled", multi_replay_get_slot_seconds(1),
+		replay_slot_is_enabled(2) ? "enabled" : "disabled", multi_replay_get_slot_seconds(2));
 	obs_log(LOG_INFO, "test tools menu item registered");
 	obs_log(LOG_INFO, "packet logger tools menu item registered");
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
