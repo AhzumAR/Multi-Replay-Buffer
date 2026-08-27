@@ -1,59 +1,80 @@
-# OBS Plugin Template
+# Multi Replay Buffer
 
-## Introduction
+Multi Replay Buffer is a native OBS Studio plugin that saves multiple replay lengths from one encoded replay buffer flow.
 
-The plugin template is meant to be used as a starting point for OBS Studio plugin development. It includes:
+The plugin follows OBS's normal Replay Buffer lifecycle: start the standard OBS Replay Buffer, then use the Multi Replay Buffer tools or hotkeys to save one configured slot or all enabled slots.
 
-* Boilerplate plugin source code
-* A CMake project file
-* GitHub Actions workflows and repository actions
+## Current Status
 
-## Supported Build Environments
+This project is still in development. It is useful for local testing, but it is not release-ready yet.
 
-| Platform  | Tool   |
-|-----------|--------|
-| Windows   | Visual Studio 17 2022 |
-| macOS     | XCode 16.0 |
-| Windows, macOS  | CMake 3.30.5 |
-| Ubuntu 24.04 | CMake 3.28.3 |
-| Ubuntu 24.04 | `ninja-build` |
-| Ubuntu 24.04 | `pkg-config`
-| Ubuntu 24.04 | `build-essential` |
+Known working local setup:
 
-## Quick Start
+| Item | Version |
+| --- | --- |
+| OBS Studio used for runtime smoke tests | 32.2.1 |
+| OBS Studio SDK used for builds | 31.1.1 |
+| Windows build target | x64 |
 
-An absolute bare-bones [Quick Start Guide](https://github.com/obsproject/obs-plugintemplate/wiki/Quick-Start-Guide) is available in the wiki.
+Expected support target for the first release is OBS Studio 31.x and 32.x on Windows x64. Do not assume older or newer OBS versions are supported until they are tested.
 
-## Documentation
+## Features
 
-All documentation can be found in the [Plugin Template Wiki](https://github.com/obsproject/obs-plugintemplate/wiki).
+- Starts and stops with OBS's normal Replay Buffer.
+- Stores encoded packets without re-encoding saved clips.
+- Supports multiple OBS audio tracks.
+- Saves individual replay slots or all enabled slots.
+- Provides OBS hotkeys for each save action.
+- Provides `Tools -> Multi Replay Buffer Settings` for enabling slots and editing slot durations.
 
-Suggested reading to get up and running:
+## Windows Install From Zip
 
-* [Getting started](https://github.com/obsproject/obs-plugintemplate/wiki/Getting-Started)
-* [Build system requirements](https://github.com/obsproject/obs-plugintemplate/wiki/Build-System-Requirements)
-* [Build system options](https://github.com/obsproject/obs-plugintemplate/wiki/CMake-Build-System-Options)
+1. Download or build `multi-replay-buffer-0.1.0-windows-x64.zip`.
+2. Close OBS Studio.
+3. Extract the zip into:
 
-## GitHub Actions & CI
+   ```text
+   C:\ProgramData\obs-studio\plugins
+   ```
 
-Default GitHub Actions workflows are available for the following repository actions:
+4. Confirm this file exists after extraction:
 
-* `push`: Run for commits or tags pushed to `master` or `main` branches.
-* `pr-pull`: Run when a Pull Request has been pushed or synchronized.
-* `dispatch`: Run when triggered by the workflow dispatch in GitHub's user interface.
-* `build-project`: Builds the actual project and is triggered by other workflows.
-* `check-format`: Checks CMake and plugin source code formatting and is triggered by other workflows.
+   ```text
+   C:\ProgramData\obs-studio\plugins\multi-replay-buffer\bin\64bit\multi-replay-buffer.dll
+   ```
 
-The workflows make use of GitHub repository actions (contained in `.github/actions`) and build scripts (contained in `.github/scripts`) which are not needed for local development, but might need to be adjusted if additional/different steps are required to build the plugin.
+5. Start OBS Studio.
+6. Open `Tools -> Multi Replay Buffer Settings`.
 
-### Retrieving build artifacts
+## Local Build
 
-Successful builds on GitHub Actions will produce build artifacts that can be downloaded for testing. These artifacts are commonly simple archives and will not contain package installers or installation programs.
+Configure and build:
 
-### Building a Release
+```powershell
+cmake --preset windows-x64
+cmake --build --preset windows-x64
+```
 
-To create a release, an appropriately named tag needs to be pushed to the `main`/`master` branch using semantic versioning (e.g., `12.3.4`, `23.4.5-beta2`). A draft release will be created on the associated repository with generated installer packages or installation programs attached as release artifacts.
+Install into the local OBS plugin folder:
 
-## Signing and Notarizing on macOS
+```powershell
+cmake --install build_x64 --config RelWithDebInfo --prefix C:/ProgramData/obs-studio/plugins
+```
 
-Basic concepts of codesigning and notarization on macOS are explained in the correspodning [Wiki article](https://github.com/obsproject/obs-plugintemplate/wiki/Codesigning-On-macOS) which has a specific section for the [GitHub Actions setup](https://github.com/obsproject/obs-plugintemplate/wiki/Codesigning-On-macOS#setting-up-code-signing-for-github-actions).
+Create a local installable zip:
+
+```powershell
+.\scripts\package-windows.ps1
+```
+
+The zip is written to `release\multi-replay-buffer-0.1.0-windows-x64.zip`.
+
+## Release Gates
+
+Before calling this plugin release-ready:
+
+- Package artifacts must install cleanly on a fresh OBS setup.
+- OBS 31.x and 32.x compatibility must be tested explicitly.
+- Start, stop, save, and settings changes must survive repeated use without crashes or hangs.
+- Resource use must be profiled against normal OBS Replay Buffer. The goal is no extra encoding and minimal CPU/GPU overhead, with predictable extra RAM for the stored encoded packets.
+- Saved files must preserve the selected OBS video encoder and enabled audio tracks.
