@@ -84,10 +84,15 @@ Minimum first-release target:
 
 | Platform | OBS Version | Install | Load | Save Single | Save All | Settings | Result |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Windows x64 | 31.x | | | | | | |
 | Windows x64 | 32.x | | | | | | |
 
 Do not mark an OBS version supported until it has a completed row.
+
+Future compatibility target:
+
+| Platform | OBS Version | Install | Load | Save Single | Save All | Settings | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Windows x64 | 31.x | Not tested | Not tested | Not tested | Not tested | Not tested | Not certified |
 
 ## Package Validation
 

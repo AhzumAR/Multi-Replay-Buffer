@@ -6,7 +6,7 @@ The plugin follows OBS's normal Replay Buffer lifecycle: start the standard OBS 
 
 ## Current Status
 
-This project is still in development. It is useful for local testing, but it is not release-ready yet.
+This project is in release-candidate testing. It has passed local Windows x64 validation on the OBS version listed below, but it should not be treated as certified for every OBS version.
 
 Known working local setup:
 
@@ -16,7 +16,7 @@ Known working local setup:
 | OBS Studio SDK used for builds | 31.1.1 |
 | Windows build target | x64 |
 
-Expected support target for the first release is OBS Studio 31.x and 32.x on Windows x64. Do not assume older or newer OBS versions are supported until they are tested.
+First release support target is Windows x64 on OBS Studio 32.x. OBS 32.2.1 has passed local smoke, stress, resource, package, and replay-file validation. OBS 31.x and other OBS versions may work, but they are not certified until they are tested.
 
 ## Features
 
@@ -74,7 +74,7 @@ The zip is written to `release\multi-replay-buffer-0.1.0-windows-x64.zip`.
 Before calling this plugin release-ready:
 
 - Package artifacts must install cleanly on a fresh OBS setup.
-- OBS 31.x and 32.x compatibility must be tested explicitly.
+- OBS 32.x compatibility must be tested explicitly. OBS 31.x remains a future compatibility target unless it is tested before release.
 - Start, stop, save, and settings changes must survive repeated use without crashes or hangs.
 - Resource use must be profiled against normal OBS Replay Buffer. The goal is no extra encoding and minimal CPU/GPU overhead, with predictable extra RAM for the stored encoded packets.
 - Saved files must preserve the selected OBS video encoder and enabled audio tracks.
