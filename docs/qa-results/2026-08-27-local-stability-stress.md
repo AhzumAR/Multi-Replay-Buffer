@@ -8,10 +8,10 @@ Test machine state:
 - Profile: Untitled
 - Scene collection: Multistream Aitum
 - Stress script: `scripts/stress-obs-replay.ps1`
-- Cycles: 3
-- Warmup per cycle: 8 seconds
-- Save wait per cycle: 6 seconds
-- Cooldown per cycle: 3 seconds
+- Main stress cycles: 10
+- Main stress warmup per cycle: 8 seconds
+- Main stress save wait per cycle: 6 seconds
+- Main stress cooldown per cycle: 3 seconds
 
 Multi Replay Buffer slot state during the run:
 
@@ -24,6 +24,7 @@ Multi Replay Buffer slot state during the run:
 | Result file | Cycles requested | Cycles completed | Status |
 | --- | ---: | ---: | --- |
 | `release/stress/20260827-123753-stress-result.json` | 3 | 3 | OK |
+| `release/stress/20260827-125221-stress-result.json` | 10 | 10 | OK |
 
 Observed behavior:
 
@@ -31,6 +32,15 @@ Observed behavior:
 - The normal OBS `Start Replay Buffer` and `Stop Replay Buffer` controls worked each cycle.
 - `Tools -> Multi Replay Buffer Save All` queued and saved all three enabled slots each cycle.
 - No `failed to save replay slot` or `cannot save` messages were observed in the matching plugin log lines.
+
+Additional slot-state checks:
+
+| Result file | Scenario | Expected behavior | Status |
+| --- | --- | --- | --- |
+| `release/stress/20260827-125804-stress-result.json` | All slots enabled after fresh OBS launch | Slot 1, Slot 2, and Slot 3 save | OK |
+| `release/stress/20260827-125851-stress-result.json` | Slot 2 disabled | Slot 1 and Slot 3 save; Slot 2 does not queue or save | OK |
+| `release/stress/20260827-125936-stress-result.json` | Slot 1, Slot 2, and Slot 3 disabled | Save All refuses to save and logs the all-disabled warning | OK |
+| `release/stress/20260827-130025-stress-result.json` | Original profile settings restored and OBS relaunched | Slot 1, Slot 2, and Slot 3 save | OK |
 
 Representative OBS log lines:
 
@@ -47,4 +57,6 @@ Representative OBS log lines:
 
 ## Interpretation
 
-This pass confirms the basic repeated start/save-all/stop loop works on the local OBS 32.2.1 install with three enabled replay slots. Before release, this still needs the full 10-cycle manual checklist, disabled-slot checks, settings persistence checks, playable-file inspection, and the OBS 31.x/32.x compatibility matrix.
+This pass confirms the repeated start/save-all/stop loop works on the local OBS 32.2.1 install with three enabled replay slots. It also confirms disabled slots are skipped, Save All refuses to write when every slot is disabled, and the restored slot settings are read correctly after OBS relaunch.
+
+Before release, this still needs direct playable-file inspection, a settings-dialog persistence pass using the user-facing dialog, and the OBS 31.x/32.x compatibility matrix.
