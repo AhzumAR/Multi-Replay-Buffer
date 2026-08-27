@@ -48,6 +48,36 @@ Pass criteria:
 - Settings persist after OBS restart.
 - OBS logs show clean start/stop/save behavior.
 
+The scripted local stress runner can cover the repeated start/save-all/stop flow:
+
+```powershell
+.\scripts\stress-obs-replay.ps1 -Cycles 10 -WarmupSeconds 8 -SaveWaitSeconds 6 -CooldownSeconds 3
+```
+
+Use the validation parameters for slot-state checks:
+
+```powershell
+.\scripts\stress-obs-replay.ps1 -Cycles 1 -ExpectedSavedSlots @('Slot 1','Slot 3') -ForbiddenSavedSlots @('Slot 2')
+.\scripts\stress-obs-replay.ps1 -Cycles 1 -ForbiddenSavedSlots @('Slot 1','Slot 2','Slot 3') -ExpectAllSlotsDisabledWarning
+```
+
+## Replay File Validation
+
+Validate the files produced by a passing stress result:
+
+```powershell
+.\scripts\check-replay-files.ps1 -StressResultPath .\release\stress\<stress-result>.json -MinDurationSeconds 1 -MinAudioStreams 1 -Decode
+```
+
+Pass criteria:
+
+- Every expected replay file exists and is non-empty.
+- `ffprobe` can parse every file.
+- Every file has a duration greater than the configured minimum.
+- Every file has at least one video stream.
+- Every file has the expected OBS audio streams.
+- Every file decodes through `ffmpeg` without media errors.
+
 ## Compatibility Matrix
 
 Minimum first-release target:
@@ -73,4 +103,3 @@ Pass criteria:
 - Zip contains `multi-replay-buffer/bin/64bit/multi-replay-buffer.dll`.
 - Zip contains `multi-replay-buffer/data/locale/en-US.ini`.
 - A fresh OBS install can load the extracted plugin.
-
