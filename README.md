@@ -78,3 +78,5 @@ Before calling this plugin release-ready:
 - Start, stop, save, and settings changes must survive repeated use without crashes or hangs.
 - Resource use must be profiled against normal OBS Replay Buffer. The goal is no extra encoding and minimal CPU/GPU overhead, with predictable extra RAM for the stored encoded packets.
 - Saved files must preserve the selected OBS video encoder and enabled audio tracks.
+
+The detailed release QA checklist is in `docs\qa-checklist.md`.
