@@ -33,7 +33,7 @@ Run on each supported OBS version:
 2. Start normal OBS Replay Buffer.
 3. Wait 30 seconds.
 4. Save Slot 1, Slot 2, Slot 3, and Save All.
-5. Change slot durations in `Tools -> Multi Replay Buffer Settings`.
+5. Change slot durations in the Multi Replay Buffer dock.
 6. Disable one slot and Save All.
 7. Disable all slots and confirm Save All refuses to save.
 8. Re-enable all slots.
@@ -60,6 +60,15 @@ Use the validation parameters for slot-state checks:
 .\scripts\stress-obs-replay.ps1 -Cycles 1 -ExpectedSavedSlots @('Slot 1','Slot 3') -ForbiddenSavedSlots @('Slot 2')
 .\scripts\stress-obs-replay.ps1 -Cycles 1 -ForbiddenSavedSlots @('Slot 1','Slot 2','Slot 3') -ExpectAllSlotsDisabledWarning
 ```
+
+Dock UI pass criteria:
+
+- The Multi Replay Buffer dock registers in OBS.
+- The Tools menu has only one plugin item: `Multi Replay Buffer`.
+- The dock shows OBS Replay Buffer status and Multi Replay Buffer status.
+- Slot controls show enabled state and duration for each slot.
+- Save buttons are disabled while OBS Replay Buffer is stopped.
+- Save buttons work while OBS Replay Buffer is running.
 
 ## Replay File Validation
 

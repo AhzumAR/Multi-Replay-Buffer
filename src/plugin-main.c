@@ -318,6 +318,7 @@ void multi_replay_set_slot_settings(size_t slot_index, bool enabled, int seconds
 
 	obs_log(LOG_INFO, "replay slot '%s' %s at %d seconds", replay_slots[slot_index].name,
 		enabled ? "enabled" : "disabled", multi_replay_get_slot_seconds(slot_index));
+	multi_replay_refresh_dock();
 }
 
 static size_t replay_slot_index_from_config(const struct replay_slot_config *slot)
@@ -1173,6 +1174,36 @@ static void queue_all_replay_slot_saves(void)
 		obs_log(LOG_WARNING, "cannot save all replay slots because every slot is disabled");
 }
 
+void multi_replay_save_slot(size_t slot_index)
+{
+	queue_replay_slot_save(slot_index);
+}
+
+void multi_replay_save_all(void)
+{
+	queue_all_replay_slot_saves();
+}
+
+bool multi_replay_obs_replay_buffer_active(void)
+{
+	return obs_frontend_replay_buffer_active();
+}
+
+bool multi_replay_output_is_active(void)
+{
+	return multi_replay_output && obs_output_active(multi_replay_output);
+}
+
+void multi_replay_toggle_obs_replay_buffer(void)
+{
+	if (obs_frontend_replay_buffer_active()) {
+		obs_frontend_replay_buffer_stop();
+		return;
+	}
+
+	obs_frontend_replay_buffer_start();
+}
+
 static void log_master_buffer_summary(struct multi_replay_output *context, const char *label)
 {
 	size_t packet_count = 0;
@@ -1606,7 +1637,7 @@ static void settings_menu_item_clicked(void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
 
-	multi_replay_open_settings_dialog();
+	multi_replay_show_dock();
 }
 
 static void save_slot_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
@@ -1669,10 +1700,12 @@ static void frontend_event_callback(enum obs_frontend_event event, void *private
 	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED:
 		obs_log(LOG_INFO, "OBS replay buffer started; starting multi replay buffer skeleton");
 		start_multi_replay_output_from_replay_buffer();
+		multi_replay_refresh_dock();
 		break;
 	case OBS_FRONTEND_EVENT_PROFILE_CHANGED:
 		load_replay_slot_settings();
 		obs_log(LOG_INFO, "multi replay buffer slot settings reloaded for active profile");
+		multi_replay_refresh_dock();
 		break;
 	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPING:
 	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED:
@@ -1680,6 +1713,7 @@ static void frontend_event_callback(enum obs_frontend_event event, void *private
 			obs_log(LOG_INFO, "OBS replay buffer stopped; stopping multi replay buffer skeleton");
 			release_multi_replay_output();
 		}
+		multi_replay_refresh_dock();
 		break;
 	default:
 		break;
@@ -1704,33 +1738,20 @@ bool obs_module_load(void)
 		obs_log(LOG_WARNING, "failed to create background save thread list mutex");
 
 	obs_frontend_add_event_callback(frontend_event_callback, NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Settings", settings_menu_item_clicked, NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Start/Stop", toggle_multi_replay_buffer_menu_item_clicked,
-					 NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save Slot 1", save_slot_1_replay_menu_item_clicked,
-					 NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save Slot 2", save_slot_2_replay_menu_item_clicked,
-					 NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save Slot 3", save_slot_3_replay_menu_item_clicked,
-					 NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Save All", save_all_replays_menu_item_clicked, NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Test", test_menu_item_clicked, NULL);
-	obs_frontend_add_tools_menu_item("Multi Replay Buffer Toggle Packet Logger", toggle_packet_logger_menu_item_clicked,
-					 NULL);
+	multi_replay_register_dock();
+	obs_frontend_add_tools_menu_item("Multi Replay Buffer", settings_menu_item_clicked, NULL);
 	register_save_hotkeys();
 
 	obs_log(LOG_INFO, "multi replay output registered");
 	obs_log(LOG_INFO, "test output registered");
 	obs_log(LOG_INFO, "OBS replay buffer event callback registered");
-	obs_log(LOG_INFO, "multi replay buffer tools menu item registered");
-	obs_log(LOG_INFO, "multi replay buffer save slot menu items registered");
+	obs_log(LOG_INFO, "multi replay buffer dock registered");
+	obs_log(LOG_INFO, "multi replay buffer tools menu shortcut registered");
 	obs_log(LOG_INFO, "multi replay buffer save hotkeys registered");
 	obs_log(LOG_INFO, "multi replay buffer slot states: slot1=%s/%ds slot2=%s/%ds slot3=%s/%ds",
 		replay_slot_is_enabled(0) ? "enabled" : "disabled", multi_replay_get_slot_seconds(0),
 		replay_slot_is_enabled(1) ? "enabled" : "disabled", multi_replay_get_slot_seconds(1),
 		replay_slot_is_enabled(2) ? "enabled" : "disabled", multi_replay_get_slot_seconds(2));
-	obs_log(LOG_INFO, "test tools menu item registered");
-	obs_log(LOG_INFO, "packet logger tools menu item registered");
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 	return true;
 }
@@ -1738,6 +1759,7 @@ bool obs_module_load(void)
 void obs_module_unload(void)
 {
 	unregister_save_hotkeys();
+	multi_replay_unregister_dock();
 	obs_frontend_remove_event_callback(frontend_event_callback, NULL);
 	release_multi_replay_output();
 	detach_replay_packet_logger();

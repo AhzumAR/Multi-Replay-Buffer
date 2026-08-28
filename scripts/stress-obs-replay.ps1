@@ -90,6 +90,14 @@ function Set-ObsForeground {
     }
 }
 
+function Dismiss-OpenMenus {
+    try {
+        [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+        Start-Sleep -Milliseconds 150
+    } catch {
+    }
+}
+
 function Find-ElementByName {
     param(
         [Parameter(Mandatory)] [Windows.Automation.AutomationElement] $RootElement,
@@ -141,6 +149,7 @@ function Invoke-Button {
         [Parameter(Mandatory)] [string] $Name
     )
 
+    Dismiss-OpenMenus
     $Button = Find-ElementByName -RootElement $Window -Scope ([Windows.Automation.TreeScope]::Descendants) -Name $Name
 
     if (!$Button) {
@@ -184,11 +193,7 @@ function Invoke-ToolsMenuItem {
     for ($Attempt = 1; $Attempt -le 5; $Attempt++) {
         Set-ObsForeground -Process $Process
 
-        try {
-            [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-            Start-Sleep -Milliseconds 150
-        } catch {
-        }
+        Dismiss-OpenMenus
 
         $Window = Get-ObsWindow -ProcessId $Process.Id
         if (!$Window) {
@@ -217,6 +222,43 @@ function Invoke-ToolsMenuItem {
     }
 
     throw "Tools menu item not found: $Name"
+}
+
+function Show-MultiReplayDock {
+    param(
+        [Parameter(Mandatory)] [System.Diagnostics.Process] $Process,
+        [Parameter(Mandatory)] [Windows.Automation.AutomationElement] $Window
+    )
+
+    $Dock = Find-ElementByName -RootElement $Window -Scope ([Windows.Automation.TreeScope]::Descendants) -Name 'Multi Replay Buffer' -TimeoutMilliseconds 1000
+    if ($Dock) {
+        return
+    }
+
+    Invoke-ToolsMenuItem -Process $Process -Window $Window -Name 'Multi Replay Buffer'
+    Start-Sleep -Milliseconds 750
+}
+
+function Invoke-DockSaveAll {
+    param(
+        [Parameter(Mandatory)] [System.Diagnostics.Process] $Process,
+        [Parameter(Mandatory)] [Windows.Automation.AutomationElement] $Window
+    )
+
+    Show-MultiReplayDock -Process $Process -Window $Window
+    Dismiss-OpenMenus
+
+    $Window = Get-ObsWindow -ProcessId $Process.Id
+    if (!$Window) {
+        throw 'OBS main window UI was not found.'
+    }
+
+    $SaveAll = Find-ElementByName -RootElement $Window -Scope ([Windows.Automation.TreeScope]::Descendants) -Name 'Save All' -TimeoutMilliseconds 3000
+    if (!$SaveAll) {
+        throw 'Multi Replay Buffer dock Save All button not found.'
+    }
+
+    $SaveAll.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
 function Try-DismissSafeModePrompt {
@@ -278,6 +320,7 @@ $Window = Get-ObsWindow -ProcessId $Process.Id
 if (!$Window) {
     throw 'OBS main window UI was not found.'
 }
+Show-MultiReplayDock -Process $Process -Window $Window
 
 $Log = Get-LatestObsLog
 $LogStartPosition = 0
@@ -302,7 +345,7 @@ for ($Cycle = 1; $Cycle -le $Cycles; $Cycle++) {
         Start-Sleep -Seconds $WarmupSeconds
 
         $Window = Get-ObsWindow -ProcessId $Process.Id
-        Invoke-ToolsMenuItem -Process $Process -Window $Window -Name 'Multi Replay Buffer Save All'
+        Invoke-DockSaveAll -Process $Process -Window $Window
         Start-Sleep -Seconds $SaveWaitSeconds
 
         $Window = Get-ObsWindow -ProcessId $Process.Id
