@@ -45,8 +45,10 @@ OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 #define MAX_REPLAY_SLOT_SECONDS 1800
 #ifdef _WIN32
 #define FFMPEG_MUX_EXE "obs-ffmpeg-mux.exe"
+#define FFMPEG_EXE "ffmpeg.exe"
 #else
 #define FFMPEG_MUX_EXE "obs-ffmpeg-mux"
+#define FFMPEG_EXE "ffmpeg"
 #endif
 
 enum mux_packet_type {
@@ -84,6 +86,12 @@ struct save_job {
 	obs_output_t *output;
 	const struct replay_slot_config *slot;
 	mux_packet_array_t source_packets;
+	struct dstr path;
+};
+
+struct trim_job {
+	const struct replay_slot_config *slot;
+	struct dstr source_path;
 	struct dstr path;
 };
 
@@ -132,10 +140,13 @@ static pthread_mutex_t replay_slot_settings_mutex;
 static bool save_threads_mutex_initialized;
 static pthread_mutex_t save_threads_mutex;
 static DARRAY(pthread_t) save_threads;
+static bool pending_slot_saves[3];
+static bool replay_save_request_active;
 
 static void copy_replay_buffer_encoders(obs_output_t *target_output, obs_output_t *source_output);
 static void release_multi_replay_output(void);
 static bool start_multi_replay_output_from_replay_buffer(void);
+static void remember_save_thread(pthread_t thread);
 static void queue_replay_slot_save(size_t slot_index);
 static void queue_all_replay_slot_saves(void);
 
@@ -608,6 +619,163 @@ static bool generate_replay_slot_path(const struct replay_slot_config *slot, str
 
 	find_best_filename(path, allow_spaces);
 	return true;
+}
+
+static bool generate_replay_slot_path_from_source(const char *source_path, const struct replay_slot_config *slot,
+						  struct dstr *path)
+{
+	if (!source_path || !*source_path)
+		return false;
+
+	dstr_copy(path, source_path);
+	dstr_replace(path, "\\", "/");
+
+	char *slash = strrchr(path->array, '/');
+	const char *dot = strrchr(path->array, '.');
+	if (!dot || (slash && dot < slash))
+		dot = path->array + path->len;
+
+	const size_t extstart = dot - path->array;
+	struct dstr ext;
+	dstr_init_copy(&ext, dot);
+	dstr_resize(path, extstart);
+	dstr_catf(path, " Multi Replay Buffer %ds", replay_slot_config_seconds(slot));
+	dstr_cat_dstr(path, &ext);
+	dstr_free(&ext);
+
+	slash = strrchr(path->array, '/');
+	if (slash) {
+		*slash = 0;
+		os_mkdirs(path->array);
+		*slash = '/';
+	}
+
+	find_best_filename(path, true);
+	return true;
+}
+
+static void cleanup_trim_job(struct trim_job *job)
+{
+	if (!job)
+		return;
+
+	dstr_free(&job->source_path);
+	dstr_free(&job->path);
+	bfree(job);
+}
+
+static bool find_ffmpeg_executable(struct dstr *path)
+{
+	char *module_ffmpeg = obs_module_file("bin/" FFMPEG_EXE);
+	if (module_ffmpeg && os_file_exists(module_ffmpeg)) {
+		dstr_copy(path, module_ffmpeg);
+		bfree(module_ffmpeg);
+		return true;
+	}
+	bfree(module_ffmpeg);
+
+	char *obs_bin_ffmpeg = os_get_executable_path_ptr(FFMPEG_EXE);
+	if (obs_bin_ffmpeg && os_file_exists(obs_bin_ffmpeg)) {
+		dstr_copy(path, obs_bin_ffmpeg);
+		bfree(obs_bin_ffmpeg);
+		return true;
+	}
+	bfree(obs_bin_ffmpeg);
+
+	dstr_copy(path, FFMPEG_EXE);
+	return true;
+}
+
+static bool trim_replay_file_with_ffmpeg(const struct trim_job *job)
+{
+	struct dstr ffmpeg_path = {0};
+
+	if (!find_ffmpeg_executable(&ffmpeg_path)) {
+		obs_log(LOG_WARNING, "could not locate ffmpeg for replay slot '%s'", job->slot->name);
+		return false;
+	}
+
+	os_process_args_t *args = os_process_args_create(ffmpeg_path.array);
+	dstr_free(&ffmpeg_path);
+	if (!args)
+		return false;
+
+	os_process_args_add_arg(args, "-hide_banner");
+	os_process_args_add_arg(args, "-loglevel");
+	os_process_args_add_arg(args, "error");
+	os_process_args_add_arg(args, "-y");
+	os_process_args_add_arg(args, "-sseof");
+	os_process_args_add_argf(args, "-%d", replay_slot_config_seconds(job->slot));
+	os_process_args_add_arg(args, "-i");
+	os_process_args_add_arg(args, job->source_path.array);
+	os_process_args_add_arg(args, "-map");
+	os_process_args_add_arg(args, "0");
+	os_process_args_add_arg(args, "-c");
+	os_process_args_add_arg(args, "copy");
+	os_process_args_add_arg(args, "-avoid_negative_ts");
+	os_process_args_add_arg(args, "make_zero");
+	os_process_args_add_arg(args, job->path.array);
+
+	os_process_pipe_t *pipe = os_process_pipe_create2(args, "r");
+	os_process_args_destroy(args);
+
+	if (!pipe) {
+		obs_log(LOG_WARNING, "failed to start ffmpeg for replay slot '%s'", job->slot->name);
+		return false;
+	}
+
+	const int code = os_process_pipe_destroy(pipe);
+	if (code != 0) {
+		obs_log(LOG_WARNING, "ffmpeg exited with code %d for replay slot '%s'", code, job->slot->name);
+		return false;
+	}
+
+	return os_file_exists(job->path.array);
+}
+
+static void *trim_replay_slot_thread(void *data)
+{
+	struct trim_job *job = data;
+
+	obs_log(LOG_INFO, "background trim started for replay slot '%s' from '%s' to '%s'", job->slot->name,
+		job->source_path.array, job->path.array);
+
+	if (trim_replay_file_with_ffmpeg(job))
+		obs_log(LOG_INFO, "saved replay slot '%s' to '%s'", job->slot->name, job->path.array);
+	else
+		obs_log(LOG_WARNING, "failed to save replay slot '%s' to '%s'", job->slot->name, job->path.array);
+
+	cleanup_trim_job(job);
+	return NULL;
+}
+
+static void queue_replay_slot_trim(const char *source_path, size_t slot_index)
+{
+	struct trim_job *job = NULL;
+	pthread_t thread;
+
+	if (slot_index >= replay_slot_count())
+		return;
+
+	job = bzalloc(sizeof(*job));
+	job->slot = &replay_slots[slot_index];
+	dstr_init_copy(&job->source_path, source_path);
+
+	if (!generate_replay_slot_path_from_source(source_path, job->slot, &job->path)) {
+		obs_log(LOG_WARNING, "failed to generate output path for replay slot '%s'", job->slot->name);
+		goto cleanup;
+	}
+
+	if (pthread_create(&thread, NULL, trim_replay_slot_thread, job) != 0) {
+		obs_log(LOG_WARNING, "failed to create background trim thread for replay slot '%s'", job->slot->name);
+		goto cleanup;
+	}
+
+	remember_save_thread(thread);
+	return;
+
+cleanup:
+	cleanup_trim_job(job);
 }
 
 static bool snapshot_replay_slot_packets(struct multi_replay_output *context, const struct replay_slot_config *slot,
@@ -1087,21 +1255,11 @@ static void wait_for_save_threads(void)
 
 static void queue_replay_slot_save(size_t slot_index)
 {
-	obs_output_t *output = NULL;
-	struct multi_replay_output *context = NULL;
-	const struct replay_slot_config *slot = NULL;
-	struct save_job *job = NULL;
-	pthread_t thread;
-	uint64_t bytes = 0;
-	size_t video_packets = 0;
-	size_t audio_packets = 0;
-	double span_sec = 0.0;
-
 	if (slot_index >= replay_slot_count())
 		return;
 
-	if (!multi_replay_output || !obs_output_active(multi_replay_output)) {
-		obs_log(LOG_WARNING, "cannot save replay slot because Multi Replay Buffer is not active");
+	if (!obs_frontend_replay_buffer_active()) {
+		obs_log(LOG_WARNING, "cannot save replay slot because OBS Replay Buffer is not active");
 		return;
 	}
 
@@ -1110,68 +1268,64 @@ static void queue_replay_slot_save(size_t slot_index)
 		return;
 	}
 
-	output = obs_output_get_ref(multi_replay_output);
-	if (!output)
-		return;
-
-	context = obs_obj_get_data(output);
-	if (!context)
-		goto cleanup;
-
-	slot = &replay_slots[slot_index];
 	if (!save_threads_mutex_initialized) {
 		obs_log(LOG_WARNING, "cannot save replay slot '%s' because background save tracking is not ready",
-			slot->name);
-		goto cleanup;
+			replay_slots[slot_index].name);
+		return;
 	}
 
-	job = bzalloc(sizeof(*job));
-	job->output = output;
-	output = NULL;
-	job->slot = slot;
-	da_init(job->source_packets);
-
-	if (!snapshot_replay_slot_packets(context, slot, &job->source_packets, &bytes, &video_packets, &audio_packets,
-					  &span_sec))
-		goto cleanup_job;
-
-	obs_log(LOG_INFO, "queueing replay slot '%s': packets=%zu video=%zu audio=%zu bytes=%llu span=%.2f sec",
-		slot->name, job->source_packets.num, video_packets, audio_packets, (unsigned long long)bytes, span_sec);
-
-	if (!generate_replay_slot_path(slot, &job->path)) {
-		obs_log(LOG_WARNING, "failed to generate output path for replay slot '%s'", slot->name);
-		goto cleanup_job;
+	pthread_mutex_lock(&save_threads_mutex);
+	pending_slot_saves[slot_index] = true;
+	if (replay_save_request_active) {
+		pthread_mutex_unlock(&save_threads_mutex);
+		obs_log(LOG_INFO, "merged replay slot '%s' into the active OBS replay save request",
+			replay_slots[slot_index].name);
+		return;
 	}
+	replay_save_request_active = true;
+	pthread_mutex_unlock(&save_threads_mutex);
 
-	if (pthread_create(&thread, NULL, save_replay_slot_thread, job) != 0) {
-		obs_log(LOG_WARNING, "failed to create background save thread for replay slot '%s'", slot->name);
-		goto cleanup_job;
-	}
-
-	remember_save_thread(thread);
-	return;
-
-cleanup_job:
-	cleanup_save_job(job);
-cleanup:
-	if (output)
-		obs_output_release(output);
+	obs_log(LOG_INFO, "requesting OBS replay save for replay slot '%s'", replay_slots[slot_index].name);
+	obs_frontend_replay_buffer_save();
 }
 
 static void queue_all_replay_slot_saves(void)
 {
 	size_t queued = 0;
 
+	if (!obs_frontend_replay_buffer_active()) {
+		obs_log(LOG_WARNING, "cannot save all replay slots because OBS Replay Buffer is not active");
+		return;
+	}
+
+	if (!save_threads_mutex_initialized) {
+		obs_log(LOG_WARNING, "cannot save all replay slots because background save tracking is not ready");
+		return;
+	}
+
+	pthread_mutex_lock(&save_threads_mutex);
 	for (size_t i = 0; i < replay_slot_count(); i++) {
 		if (!replay_slot_is_enabled(i))
 			continue;
 
-		queue_replay_slot_save(i);
+		pending_slot_saves[i] = true;
 		queued++;
 	}
+	if (queued && replay_save_request_active) {
+		pthread_mutex_unlock(&save_threads_mutex);
+		obs_log(LOG_INFO, "merged %zu replay slots into the active OBS replay save request", queued);
+		return;
+	}
+	if (queued)
+		replay_save_request_active = true;
+	pthread_mutex_unlock(&save_threads_mutex);
 
 	if (!queued)
 		obs_log(LOG_WARNING, "cannot save all replay slots because every slot is disabled");
+	else {
+		obs_log(LOG_INFO, "requesting OBS replay save for %zu replay slots", queued);
+		obs_frontend_replay_buffer_save();
+	}
 }
 
 void multi_replay_save_slot(size_t slot_index)
@@ -1191,7 +1345,7 @@ bool multi_replay_obs_replay_buffer_active(void)
 
 bool multi_replay_output_is_active(void)
 {
-	return multi_replay_output && obs_output_active(multi_replay_output);
+	return obs_frontend_replay_buffer_active();
 }
 
 void multi_replay_toggle_obs_replay_buffer(void)
@@ -1590,19 +1744,7 @@ static void toggle_multi_replay_buffer_menu_item_clicked(void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
 
-	if (multi_replay_output && obs_output_active(multi_replay_output)) {
-		obs_log(LOG_INFO, "stopping multi replay buffer skeleton");
-		release_multi_replay_output();
-		return;
-	}
-
-	if (!obs_frontend_replay_buffer_active()) {
-		obs_log(LOG_WARNING,
-			"start OBS Replay Buffer first; multi replay buffer skeleton follows the normal OBS replay buffer");
-		return;
-	}
-
-	start_multi_replay_output_from_replay_buffer();
+	obs_log(LOG_INFO, "legacy multi replay output toggle ignored; using OBS Replay Buffer save path");
 }
 
 static void save_slot_1_replay_menu_item_clicked(void *private_data)
@@ -1692,15 +1834,62 @@ static void unregister_save_hotkeys(void)
 	}
 }
 
+static void handle_replay_buffer_saved(void)
+{
+	bool slots_to_save[3] = {false, false, false};
+	bool any_slots = false;
+	char *last_replay = obs_frontend_get_last_replay();
+
+	if (!last_replay || !*last_replay) {
+		obs_log(LOG_WARNING, "cannot save replay slots because OBS did not report a replay file path");
+		if (save_threads_mutex_initialized) {
+			pthread_mutex_lock(&save_threads_mutex);
+			replay_save_request_active = false;
+			pthread_mutex_unlock(&save_threads_mutex);
+		}
+		bfree(last_replay);
+		return;
+	}
+
+	if (save_threads_mutex_initialized)
+		pthread_mutex_lock(&save_threads_mutex);
+
+	for (size_t i = 0; i < replay_slot_count(); i++) {
+		slots_to_save[i] = pending_slot_saves[i];
+		pending_slot_saves[i] = false;
+		any_slots = any_slots || slots_to_save[i];
+	}
+	replay_save_request_active = false;
+
+	if (save_threads_mutex_initialized)
+		pthread_mutex_unlock(&save_threads_mutex);
+
+	if (!any_slots) {
+		bfree(last_replay);
+		return;
+	}
+
+	obs_log(LOG_INFO, "OBS replay saved to '%s'; queueing requested replay slot trims", last_replay);
+
+	for (size_t i = 0; i < replay_slot_count(); i++) {
+		if (slots_to_save[i])
+			queue_replay_slot_trim(last_replay, i);
+	}
+
+	bfree(last_replay);
+}
+
 static void frontend_event_callback(enum obs_frontend_event event, void *private_data)
 {
 	UNUSED_PARAMETER(private_data);
 
 	switch (event) {
 	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED:
-		obs_log(LOG_INFO, "OBS replay buffer started; starting multi replay buffer skeleton");
-		start_multi_replay_output_from_replay_buffer();
+		obs_log(LOG_INFO, "OBS replay buffer started; Multi Replay Buffer is ready");
 		multi_replay_refresh_dock();
+		break;
+	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED:
+		handle_replay_buffer_saved();
 		break;
 	case OBS_FRONTEND_EVENT_PROFILE_CHANGED:
 		load_replay_slot_settings();
@@ -1709,10 +1898,7 @@ static void frontend_event_callback(enum obs_frontend_event event, void *private
 		break;
 	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPING:
 	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED:
-		if (multi_replay_output) {
-			obs_log(LOG_INFO, "OBS replay buffer stopped; stopping multi replay buffer skeleton");
-			release_multi_replay_output();
-		}
+		obs_log(LOG_INFO, "OBS replay buffer stopped; Multi Replay Buffer is waiting");
 		multi_replay_refresh_dock();
 		break;
 	default:
@@ -1722,7 +1908,6 @@ static void frontend_event_callback(enum obs_frontend_event event, void *private
 
 bool obs_module_load(void)
 {
-	obs_register_output(&multi_replay_output_info);
 	obs_register_output(&test_output_info);
 	da_init(save_threads);
 	if (pthread_mutex_init(&replay_slot_settings_mutex, NULL) == 0)
@@ -1742,7 +1927,6 @@ bool obs_module_load(void)
 	obs_frontend_add_tools_menu_item("Multi Replay Buffer", settings_menu_item_clicked, NULL);
 	register_save_hotkeys();
 
-	obs_log(LOG_INFO, "multi replay output registered");
 	obs_log(LOG_INFO, "test output registered");
 	obs_log(LOG_INFO, "OBS replay buffer event callback registered");
 	obs_log(LOG_INFO, "multi replay buffer dock registered");

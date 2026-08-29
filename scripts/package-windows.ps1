@@ -30,6 +30,25 @@ New-Item -ItemType Directory -Path $InstallRoot | Out-Null
 cmake --build --preset "windows-$Target" --config $Configuration
 cmake --install $BuildDir --config $Configuration --prefix $InstallRoot
 
+$ObsDepsRoot = Join-Path $ProjectRoot ".deps/obs-deps-2025-07-11-$Target"
+$FfmpegSourceDirectory = Join-Path $ObsDepsRoot 'bin'
+if (!(Test-Path -LiteralPath (Join-Path $FfmpegSourceDirectory 'ffmpeg.exe'))) {
+    throw "FFmpeg executable not found: $(Join-Path $FfmpegSourceDirectory 'ffmpeg.exe')"
+}
+
+$FfmpegTargetDirectory = Join-Path $InstallRoot "$($BuildSpec.name)/data/bin"
+New-Item -ItemType Directory -Path $FfmpegTargetDirectory -Force | Out-Null
+Get-ChildItem -LiteralPath $FfmpegSourceDirectory -File |
+    Where-Object { $_.Name -eq 'ffmpeg.exe' -or $_.Extension -eq '.dll' } |
+    Copy-Item -Destination $FfmpegTargetDirectory -Force
+
+$FfmpegLicenseSource = Join-Path $ObsDepsRoot 'licenses/FFmpeg'
+if (Test-Path -LiteralPath $FfmpegLicenseSource) {
+    $FfmpegLicenseTarget = Join-Path $InstallRoot "$($BuildSpec.name)/data/licenses/FFmpeg"
+    New-Item -ItemType Directory -Path $FfmpegLicenseTarget -Force | Out-Null
+    Copy-Item -Path (Join-Path $FfmpegLicenseSource '*') -Destination $FfmpegLicenseTarget -Recurse -Force
+}
+
 if (Test-Path -LiteralPath $OutputPath) {
     Remove-Item -LiteralPath $OutputPath -Force
 }

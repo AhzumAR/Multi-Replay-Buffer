@@ -386,9 +386,9 @@ for ($Cycle = 1; $Cycle -le $Cycles; $Cycle++) {
 $LogLines = @()
 if ($Log -and (Test-Path -LiteralPath $Log.FullName)) {
     $Needles = @(
-        'multi replay output started',
-        'multi replay output stopped',
-        'queueing replay slot',
+        'requesting OBS replay save',
+        'OBS replay saved',
+        'background trim started',
         'saved replay slot',
         'failed to save replay slot',
         'cannot save'
@@ -426,11 +426,11 @@ foreach ($Slot in $ExpectedSavedSlots) {
 }
 
 foreach ($Slot in $ForbiddenSavedSlots) {
-    $Queued = @($LogLines | Where-Object { $_ -like "*queueing replay slot '$Slot'*" }).Count
+    $Queued = @($LogLines | Where-Object { $_ -like "*background trim started for replay slot '$Slot'*" }).Count
     $Saved = @($LogLines | Where-Object { $_ -like "*saved replay slot '$Slot'*" }).Count
 
     if ($Queued -gt 0 -or $Saved -gt 0) {
-        $ValidationErrors.Add("Expected no queue/save activity for $Slot, but found $Queued queue and $Saved save lines.")
+        $ValidationErrors.Add("Expected no trim/save activity for $Slot, but found $Queued trim and $Saved save lines.")
     }
 }
 

@@ -198,7 +198,7 @@ void multi_replay_refresh_dock(void)
 	}
 
 	if (slotStatusLabel) {
-		slotStatusLabel->setText(multiReplayActive ? QStringLiteral("Multi Replay Buffer: active")
+		slotStatusLabel->setText(multiReplayActive ? QStringLiteral("Multi Replay Buffer: ready")
 							   : QStringLiteral("Multi Replay Buffer: waiting"));
 	}
 

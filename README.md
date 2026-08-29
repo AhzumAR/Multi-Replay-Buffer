@@ -1,6 +1,6 @@
 # Multi Replay Buffer
 
-Multi Replay Buffer is a native OBS Studio plugin that saves multiple replay lengths from one encoded replay buffer flow.
+Multi Replay Buffer is a native OBS Studio plugin that saves multiple replay lengths from OBS's normal Replay Buffer.
 
 The plugin follows OBS's normal Replay Buffer lifecycle: start the standard OBS Replay Buffer, then use the Multi Replay Buffer dock or hotkeys to save one configured slot or all enabled slots.
 
@@ -21,7 +21,7 @@ First release support target is Windows x64 on OBS Studio 32.x. OBS 32.2.1 has p
 ## Features
 
 - Starts and stops with OBS's normal Replay Buffer.
-- Stores encoded packets without re-encoding saved clips.
+- Uses OBS's normal Replay Buffer save path, then stream-copies shorter slot files without re-encoding.
 - Supports multiple OBS audio tracks.
 - Saves individual replay slots or all enabled slots.
 - Provides a dockable OBS panel for replay status, slot enable/disable controls, slot durations, and save buttons.
@@ -77,7 +77,7 @@ Before calling this plugin release-ready:
 - Package artifacts must install cleanly on a fresh OBS setup.
 - OBS 32.x compatibility must be tested explicitly. OBS 31.x remains a future compatibility target unless it is tested before release.
 - Start, stop, save, and settings changes must survive repeated use without crashes or hangs.
-- Resource use must be profiled against normal OBS Replay Buffer. The goal is no extra encoding and minimal CPU/GPU overhead, with predictable extra RAM for the stored encoded packets.
+- Resource use must be profiled against normal OBS Replay Buffer. The goal is no extra encoding and no duplicate in-memory replay buffer.
 - Saved files must preserve the selected OBS video encoder and enabled audio tracks.
 
 The detailed release QA checklist is in `docs\qa-checklist.md`.
